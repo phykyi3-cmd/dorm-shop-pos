@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react'
+import React, { useCallback, useEffect, useMemo, useState } from 'react'
 import {
   ShoppingBag,
   Package,
@@ -15,30 +15,52 @@ import {
   AlertTriangle,
   Wallet,
   CheckCircle2,
+  ShieldCheck,
+  LogOut,
+  Cloud,
 } from 'lucide-react'
 import {
+  DEFAULT_SHOP,
   ITEM_CATEGORIES,
   QUICK_EMOJIS,
+  adjustItemStock,
+  deleteSaleAndRestoreStock,
   exportSalesCSV,
+  fetchItems,
+  fetchSales,
+  fetchShop,
   formatMMK,
   formatTime,
-  loadItems,
-  loadSales,
-  loadShop,
-  saveItems,
-  saveSales,
-  saveShop,
+  markSalePaid,
+  recordSale,
+  removeItem,
+  subscribePosAll,
   toLocalDateKey,
   toLocalMonthKey,
+  updateShopName,
+  upsertItem,
 } from './lib/accountingStore'
+import { isSupabaseConfigured } from './lib/supabase'
+
+const POS_PIN = import.meta.env.VITE_POS_PIN || '9856'
 
 export default function App() {
+  // 2-Person Private Passcode Gate
+  const [unlocked, setUnlocked] = useState(
+    () => localStorage.getItem('dorm_pos_unlocked_v1') === '1'
+  )
+  const [pinInput, setPinInput] = useState('')
+  const [pinError, setPinError] = useState('')
+  const [failedAttempts, setFailedAttempts] = useState(0)
+  const [lockUntil, setLockUntil] = useState(0)
+
   const [tab, setTab] = useState('sell') // sell | stock | report
-  const [items, setItems] = useState(() => loadItems())
-  const [sales, setSales] = useState(() => loadSales())
-  const [shop, setShop] = useState(() => loadShop())
+  const [items, setItems] = useState([])
+  const [sales, setSales] = useState([])
+  const [shop, setShop] = useState(DEFAULT_SHOP)
   const [editingShopName, setEditingShopName] = useState(false)
-  const [shopNameInput, setShopNameInput] = useState(shop.name)
+  const [shopNameInput, setShopNameInput] = useState(DEFAULT_SHOP.name)
+  const [saving, setSaving] = useState(false)
 
   // Quick Sell state
   const [search, setSearch] = useState('')
@@ -68,19 +90,60 @@ export default function App() {
   const [reportDate, setReportDate] = useState(todayKey)
   const [reportMonth, setReportMonth] = useState(thisMonthKey)
 
+  const loadAll = useCallback(async () => {
+    const [s, it, sl] = await Promise.all([
+      fetchShop(),
+      fetchItems(),
+      fetchSales(),
+    ])
+    setShop(s)
+    setItems(it)
+    setSales(sl)
+  }, [])
+
+  useEffect(() => {
+    if (!unlocked) return
+    loadAll()
+    const unsub = subscribePosAll(loadAll)
+    return () => unsub()
+  }, [unlocked, loadAll])
+
   const showToast = (msg) => {
     setToast(msg)
     setTimeout(() => setToast(''), 2200)
   }
 
-  const updateItemsState = (next) => {
-    setItems(next)
-    saveItems(next)
+  const handleUnlock = (e) => {
+    e.preventDefault()
+    const now = Date.now()
+    if (now < lockUntil) {
+      const secs = Math.ceil((lockUntil - now) / 1000)
+      setPinError(`အကြိမ်များစွာ မှားနေပါသည်။ ${secs} စက္ကန့် စောင့်ပြီးမှ ပြန်ကြိုးစားပါ။`)
+      return
+    }
+    if (pinInput.trim() === POS_PIN) {
+      localStorage.setItem('dorm_pos_unlocked_v1', '1')
+      setUnlocked(true)
+      setPinError('')
+      setFailedAttempts(0)
+    } else {
+      const nextFails = failedAttempts + 1
+      setFailedAttempts(nextFails)
+      setPinInput('')
+      if (nextFails >= 5) {
+        setLockUntil(Date.now() + 60000)
+        setFailedAttempts(0)
+        setPinError('၅ ကြိမ်မှားသွားပါပြီ။ ၆၀ စက္ကန့် ခဏပိတ်ထားပါသည်။')
+      } else {
+        setPinError(`လျှို့ဝှက်နံပါတ် မှားနေပါသည် (${5 - nextFails} ကြိမ်ကျန်)။`)
+      }
+    }
   }
 
-  const updateSalesState = (next) => {
-    setSales(next)
-    saveSales(next)
+  const handleLock = () => {
+    localStorage.removeItem('dorm_pos_unlocked_v1')
+    setUnlocked(false)
+    setPinInput('')
   }
 
   // Today summary
@@ -140,41 +203,38 @@ export default function App() {
     })
   }
 
-  const handleCompleteSale = (e) => {
+  const handleCompleteSale = async (e) => {
     e.preventDefault()
-    if (!billEntries.length) return
-
-    const newSale = {
-      id: `sale_${Date.now()}`,
-      createdAt: new Date().toISOString(),
-      paymentMethod,
-      isPaid: paymentMethod !== 'အကြွေး',
-      note: saleNote.trim(),
-      items: billEntries.map((i) => ({
-        id: i.id,
-        name: i.name,
-        qty: i.qty,
-        costPrice: i.costPrice,
-        sellPrice: i.sellPrice,
-      })),
-      totalRevenue: billRevenue,
-      totalCost: billCost,
-      totalProfit: billProfit,
+    if (!billEntries.length || saving) return
+    setSaving(true)
+    try {
+      const newSale = {
+        id: `sale_${Date.now()}`,
+        createdAt: new Date().toISOString(),
+        paymentMethod,
+        isPaid: paymentMethod !== 'အကြွေး',
+        note: saleNote.trim(),
+        items: billEntries.map((i) => ({
+          id: i.id,
+          name: i.name,
+          qty: i.qty,
+          costPrice: i.costPrice,
+          sellPrice: i.sellPrice,
+        })),
+        totalRevenue: billRevenue,
+        totalCost: billCost,
+        totalProfit: billProfit,
+      }
+      await recordSale(newSale, items)
+      await loadAll()
+      setBill({})
+      setSaleNote('')
+      setPaymentMethod('လက်ငင်း')
+      setBillModalOpen(false)
+      showToast(`✓ အရောင်းမှတ်ပြီး (${formatMMK(billRevenue)} | အမြတ် +${formatMMK(billProfit)})`)
+    } finally {
+      setSaving(false)
     }
-
-    const nextItems = items.map((it) => {
-      const soldQty = bill[it.id] || 0
-      if (!soldQty) return it
-      return { ...it, stock: Math.max(0, Number(it.stock || 0) - soldQty) }
-    })
-
-    updateItemsState(nextItems)
-    updateSalesState([newSale, ...sales])
-    setBill({})
-    setSaleNote('')
-    setPaymentMethod('လက်ငင်း')
-    setBillModalOpen(false)
-    showToast(`✓ အရောင်းမှတ်ပြီး (${formatMMK(billRevenue)} | အမြတ် +${formatMMK(billProfit)})`)
   }
 
   const openAddItem = () => {
@@ -203,63 +263,50 @@ export default function App() {
     setItemModalOpen(true)
   }
 
-  const handleSaveItem = (e) => {
+  const handleSaveItem = async (e) => {
     e.preventDefault()
-    const payload = {
-      name: itemForm.name.trim(),
-      category: itemForm.category,
-      costPrice: Math.max(0, Number(itemForm.costPrice) || 0),
-      sellPrice: Math.max(0, Number(itemForm.sellPrice) || 0),
-      stock: Math.max(0, Number(itemForm.stock) || 0),
-      emoji: itemForm.emoji || '🍪',
-    }
-    if (!payload.name) return
-
-    if (editingItem) {
-      updateItemsState(
-        items.map((it) => (it.id === editingItem.id ? { ...it, ...payload } : it))
+    if (!itemForm.name.trim() || saving) return
+    setSaving(true)
+    try {
+      await upsertItem({
+        id: editingItem?.id,
+        ...itemForm,
+      })
+      await loadAll()
+      setItemModalOpen(false)
+      showToast(
+        editingItem
+          ? '✓ ပစ္စည်းအချက်အလက် ပြင်ဆင်ပြီးပါပြီ'
+          : '✓ ပစ္စည်းအသစ် ထည့်ပြီးပါပြီ'
       )
-      showToast('✓ ပစ္စည်းအချက်အလက် ပြင်ဆင်ပြီးပါပြီ')
-    } else {
-      updateItemsState([{ id: `it_${Date.now()}`, ...payload }, ...items])
-      showToast('✓ ပစ္စည်းအသစ် ထည့်ပြီးပါပြီ')
+    } finally {
+      setSaving(false)
     }
-    setItemModalOpen(false)
   }
 
-  const handleQuickRestock = (id, delta) => {
-    updateItemsState(
-      items.map((it) =>
-        it.id === id ? { ...it, stock: Math.max(0, Number(it.stock || 0) + delta) } : it
-      )
-    )
+  const handleQuickRestock = async (item, delta) => {
+    await adjustItemStock(item.id, Number(item.stock || 0) + delta)
+    await loadAll()
     showToast(`+${delta} ခု လက်ကျန်တိုးပြီး`)
   }
 
-  const handleDeleteItem = (id) => {
+  const handleDeleteItem = async (id) => {
     if (!window.confirm('ဒီပစ္စည်းကို ဖျက်မှာ သေချာပါသလား?')) return
-    updateItemsState(items.filter((it) => it.id !== id))
+    await removeItem(id)
+    await loadAll()
   }
 
-  const handleDeleteSale = (sale) => {
+  const handleDeleteSale = async (sale) => {
     if (!window.confirm('ဒီအရောင်းမှတ်တမ်းကို ဖျက်ပြီး လက်ကျန်ပြန်ပေါင်းမလား?'))
       return
-    const restoredItems = items.map((it) => {
-      const sold = (sale.items || []).find((x) => x.id === it.id)
-      if (!sold) return it
-      return { ...it, stock: Number(it.stock || 0) + Number(sold.qty || 0) }
-    })
-    updateItemsState(restoredItems)
-    updateSalesState(sales.filter((s) => s.id !== sale.id))
+    await deleteSaleAndRestoreStock(sale, items)
+    await loadAll()
     showToast('✓ မှတ်တမ်းဖျက်ပြီး လက်ကျန်ပြန်ပေါင်းပြီးပါပြီ')
   }
 
-  const handleMarkPaid = (saleId) => {
-    updateSalesState(
-      sales.map((s) =>
-        s.id === saleId ? { ...s, isPaid: true, paymentMethod: 'လက်ငင်း (ရှင်းပြီး)' } : s
-      )
-    )
+  const handleMarkPaid = async (saleId) => {
+    await markSalePaid(saleId)
+    await loadAll()
     showToast('✓ အကြွေးရှင်းပြီး မှတ်သားပြီးပါပြီ')
   }
 
@@ -313,17 +360,60 @@ export default function App() {
     )
   }, [items])
 
-  const handleSaveShopName = (e) => {
+  const handleSaveShopName = async (e) => {
     e.preventDefault()
-    const next = { ...shop, name: shopNameInput.trim() || shop.name }
+    const next = await updateShopName(shopNameInput)
     setShop(next)
-    saveShop(next)
     setEditingShopName(false)
+  }
+
+  // Private 2-Person Passcode Screen
+  if (!unlocked) {
+    return (
+      <div className="min-h-screen flex items-center justify-center p-4 bg-[#0A0D0B] text-zinc-100">
+        <div className="w-full max-w-sm bg-[#131815] rounded-3xl p-6 border border-white/10 shadow-2xl">
+          <div className="w-12 h-12 rounded-2xl bg-lime-400/15 border border-lime-400/30 text-lime-400 flex items-center justify-center mx-auto mb-3">
+            <ShieldCheck className="w-6 h-6" />
+          </div>
+          <h1 className="text-center font-extrabold text-lg text-white">
+            ဆိုင်ပိုင်ရှင် သီးသန့် (Private)
+          </h1>
+          <p className="text-center text-xs text-zinc-400 mt-1">
+            ၂ ယောက်သာ အသုံးပြုရန် — လျှို့ဝှက် Passcode ရိုက်ထည့်ပါ
+          </p>
+
+          <form onSubmit={handleUnlock} className="mt-5 space-y-3">
+            <input
+              type="password"
+              inputMode="numeric"
+              value={pinInput}
+              onChange={(e) => {
+                setPinInput(e.target.value)
+                setPinError('')
+              }}
+              placeholder="••••••••"
+              className="w-full text-center tracking-widest text-lg font-bold px-4 py-3 rounded-2xl bg-[#0A0D0B] border border-white/15 focus:border-lime-400 text-white outline-none"
+              autoFocus
+            />
+            {pinError && (
+              <p className="text-xs text-rose-400 text-center font-semibold">
+                {pinError}
+              </p>
+            )}
+            <button
+              type="submit"
+              className="w-full py-3 rounded-2xl bg-lime-400 hover:bg-lime-300 text-black font-extrabold text-sm cursor-pointer transition"
+            >
+              ဝင်ရောက်မယ်
+            </button>
+          </form>
+        </div>
+      </div>
+    )
   }
 
   return (
     <div className="min-h-screen bg-[#0A0D0B] text-zinc-100 pb-36">
-      {/* Toast Notification */}
       {toast && (
         <div className="fixed top-4 left-1/2 -translate-x-1/2 z-50 px-4 py-2.5 rounded-2xl bg-lime-400 text-black text-xs font-extrabold shadow-[0_8px_30px_rgba(163,230,53,0.4)] whitespace-nowrap">
           {toast}
@@ -343,7 +433,7 @@ export default function App() {
                   <input
                     value={shopNameInput}
                     onChange={(e) => setShopNameInput(e.target.value)}
-                    className="px-2.5 py-1 rounded-lg bg-[#131815] border border-lime-400/60 text-sm font-bold text-white outline-none w-44"
+                    className="px-2.5 py-1 rounded-lg bg-[#131815] border border-lime-400/60 text-sm font-bold text-white outline-none w-40"
                     autoFocus
                   />
                   <button
@@ -368,23 +458,37 @@ export default function App() {
                   <Edit3 className="w-3.5 h-3.5 text-zinc-500 group-hover:text-lime-400 shrink-0" />
                 </button>
               )}
-              <p className="text-[11px] text-zinc-400">
-                အရောင်းအဝယ်နှင့် အမြတ်စာရင်းတွက်
-              </p>
+              <div className="flex items-center gap-1.5 text-[11px] text-zinc-400">
+                <Cloud className="w-3 h-3 text-lime-400" />
+                <span>
+                  {isSupabaseConfigured
+                    ? '2-Device Live Sync'
+                    : 'Local Mode'}
+                </span>
+              </div>
             </div>
           </div>
 
-          <button
-            onClick={() => setTab('report')}
-            className="px-3 py-1.5 rounded-2xl bg-lime-400/10 border border-lime-400/35 text-right shrink-0 cursor-pointer hover:bg-lime-400/20 transition"
-          >
-            <div className="text-[10px] font-bold text-lime-300">
-              ဒီနေ့ အမြတ်
-            </div>
-            <div className="text-xs sm:text-sm font-extrabold text-lime-400">
-              +{formatMMK(todaySummary.profit)}
-            </div>
-          </button>
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              onClick={() => setTab('report')}
+              className="px-3 py-1.5 rounded-2xl bg-lime-400/10 border border-lime-400/35 text-right cursor-pointer hover:bg-lime-400/20 transition"
+            >
+              <div className="text-[10px] font-bold text-lime-300">
+                ဒီနေ့ အမြတ်
+              </div>
+              <div className="text-xs sm:text-sm font-extrabold text-lime-400">
+                +{formatMMK(todaySummary.profit)}
+              </div>
+            </button>
+            <button
+              onClick={handleLock}
+              title="လော့ခ်ချမယ်"
+              className="p-2 rounded-xl bg-white/5 hover:bg-rose-500/20 text-zinc-400 hover:text-rose-300 transition cursor-pointer"
+            >
+              <LogOut className="w-4 h-4" />
+            </button>
+          </div>
         </div>
       </header>
 
@@ -392,7 +496,6 @@ export default function App() {
         {/* ================= TAB 1: QUICK SELL ================= */}
         {tab === 'sell' && (
           <div className="space-y-3.5">
-            {/* Today Summary Bar */}
             <div className="grid grid-cols-3 gap-2.5">
               <div className="bg-[#131815] rounded-2xl p-3 border border-white/10">
                 <div className="text-[10px] font-bold text-zinc-400">
@@ -420,7 +523,6 @@ export default function App() {
               </div>
             </div>
 
-            {/* Search & Categories */}
             <div className="relative">
               <Search className="w-4 h-4 text-zinc-500 absolute left-3.5 top-1/2 -translate-y-1/2" />
               <input
@@ -452,7 +554,6 @@ export default function App() {
               })}
             </div>
 
-            {/* Empty State or Product Grid */}
             {items.length === 0 ? (
               <div className="bg-[#131815] rounded-3xl p-8 border border-lime-400/25 text-center space-y-3">
                 <div className="text-5xl">🛍️</div>
@@ -461,7 +562,8 @@ export default function App() {
                 </h2>
                 <p className="text-xs text-zinc-400 max-w-xs mx-auto leading-relaxed">
                   ကိုယ်ရောင်းမယ့် ပစ္စည်းလေးတွေရဲ့ အရင်းဈေး၊ ရောင်းဈေးနဲ့
-                  လက်ကျန်အရေအတွက်ကို အရင်ထည့်လိုက်ပါ။
+                  လက်ကျန်အရေအတွက်ကို အရင်ထည့်လိုက်ပါ။ ၂ ယောက်လုံးရဲ့ ဖုန်းမှာ
+                  အလိုအလျောက် တူညီသွားပါမယ်။
                 </p>
                 <button
                   onClick={openAddItem}
@@ -626,13 +728,13 @@ export default function App() {
                               လက်ကျန်: {item.stock} ခု
                             </span>
                             <button
-                              onClick={() => handleQuickRestock(item.id, 5)}
+                              onClick={() => handleQuickRestock(item, 5)}
                               className="px-2 py-0.5 rounded-lg bg-lime-400/15 hover:bg-lime-400/25 text-lime-300 text-[11px] font-bold cursor-pointer"
                             >
                               +5 ထပ်ဖြည့်
                             </button>
                             <button
-                              onClick={() => handleQuickRestock(item.id, 10)}
+                              onClick={() => handleQuickRestock(item, 10)}
                               className="px-2 py-0.5 rounded-lg bg-lime-400/15 hover:bg-lime-400/25 text-lime-300 text-[11px] font-bold cursor-pointer"
                             >
                               +10
@@ -668,7 +770,6 @@ export default function App() {
         {/* ================= TAB 3: ACCOUNTING REPORT ================= */}
         {tab === 'report' && (
           <div className="space-y-4">
-            {/* Scope & Date Filter */}
             <div className="bg-[#131815] rounded-2xl p-3.5 border border-white/10 space-y-3">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="flex gap-1.5">
@@ -735,7 +836,6 @@ export default function App() {
               )}
             </div>
 
-            {/* 4 Accounting KPI Cards */}
             <div className="grid grid-cols-2 gap-3">
               <div className="bg-[#131815] rounded-2xl p-4 border border-white/10">
                 <div className="text-[11px] font-bold text-zinc-400">
@@ -780,7 +880,6 @@ export default function App() {
               </div>
             </div>
 
-            {/* Item-by-Item Breakdown */}
             <div className="bg-[#131815] rounded-2xl p-4 border border-white/10 space-y-2.5">
               <h3 className="font-extrabold text-sm text-white">
                 ပစ္စည်းတစ်မျိုးချင်းစီ ရောင်းရမှုနှင့် အမြတ်
@@ -818,7 +917,6 @@ export default function App() {
               )}
             </div>
 
-            {/* Detailed Sales History Log */}
             <div className="bg-[#131815] rounded-2xl p-4 border border-white/10 space-y-3">
               <h3 className="font-extrabold text-sm text-white">
                 အရောင်းမှတ်တမ်း အသေးစိတ် ({reportData.scopedSales.length})
@@ -924,7 +1022,7 @@ export default function App() {
         </div>
       )}
 
-      {/* Bottom Navigation Bar (Dark + Glowing Lime) */}
+      {/* Bottom Navigation Bar */}
       <nav className="fixed bottom-0 left-0 right-0 z-30 bg-[#0D110E]/95 backdrop-blur-xl border-t border-white/10">
         <div className="max-w-3xl mx-auto px-4 py-2 grid grid-cols-3 gap-2">
           {[
@@ -1034,9 +1132,10 @@ export default function App() {
 
             <button
               type="submit"
-              className="w-full py-3.5 rounded-2xl bg-lime-400 hover:bg-lime-300 text-black font-extrabold text-sm shadow-[0_6px_20px_rgba(163,230,53,0.3)] cursor-pointer"
+              disabled={saving}
+              className="w-full py-3.5 rounded-2xl bg-lime-400 hover:bg-lime-300 disabled:opacity-50 text-black font-extrabold text-sm shadow-[0_6px_20px_rgba(163,230,53,0.3)] cursor-pointer"
             >
-              ✓ အရောင်းသိမ်းမယ် ({formatMMK(billRevenue)})
+              {saving ? 'သိမ်းနေပါသည်...' : `✓ အရောင်းသိမ်းမယ် (${formatMMK(billRevenue)})`}
             </button>
           </form>
         </div>
@@ -1179,9 +1278,10 @@ export default function App() {
               </button>
               <button
                 type="submit"
-                className="flex-1 py-2.5 rounded-xl bg-lime-400 hover:bg-lime-300 text-black font-extrabold text-sm cursor-pointer"
+                disabled={saving}
+                className="flex-1 py-2.5 rounded-xl bg-lime-400 hover:bg-lime-300 disabled:opacity-50 text-black font-extrabold text-sm cursor-pointer"
               >
-                သိမ်းမယ်
+                {saving ? 'သိမ်းနေ...' : 'သိမ်းမယ်'}
               </button>
             </div>
           </form>
