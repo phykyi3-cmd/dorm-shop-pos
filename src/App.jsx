@@ -34,12 +34,14 @@ import {
   formatMMK,
   formatTime,
   markSalePaid,
+  normalizeDigits,
   recordSale,
   removeItem,
   restoreFullBackupJSON,
   subscribePosAll,
   toLocalDateKey,
   toLocalMonthKey,
+  toSafeInt,
   updateShopName,
   upsertItem,
 } from './lib/accountingStore'
@@ -76,6 +78,7 @@ export default function App() {
   // Stock modal state
   const [itemModalOpen, setItemModalOpen] = useState(false)
   const [editingItem, setEditingItem] = useState(null)
+  const [itemFormError, setItemFormError] = useState('')
   const [itemForm, setItemForm] = useState({
     name: '',
     category: 'မုန့်မျိုးစုံ',
@@ -228,13 +231,19 @@ export default function App() {
         totalCost: billCost,
         totalProfit: billProfit,
       }
-      await recordSale(newSale, items)
+      const res = await recordSale(newSale, items)
       await loadAll()
       setBill({})
       setSaleNote('')
       setPaymentMethod('လက်ငင်း')
       setBillModalOpen(false)
-      showToast(`✓ အရောင်းမှတ်ပြီး (${formatMMK(billRevenue)})`)
+      showToast(
+        res?.cloudSynced === false
+          ? `✓ စက်ထဲသိမ်းပြီး (${formatMMK(billRevenue)})`
+          : `✓ အရောင်းမှတ်ပြီး (${formatMMK(billRevenue)})`
+      )
+    } catch {
+      showToast('✗ အရောင်းသိမ်းရာတွင် အမှားဖြစ်သွားပါသည်။ ထပ်စမ်းကြည့်ပါ။')
     } finally {
       setSaving(false)
     }
@@ -242,6 +251,7 @@ export default function App() {
 
   const openAddItem = () => {
     setEditingItem(null)
+    setItemFormError('')
     setItemForm({
       name: '',
       category: 'မုန့်မျိုးစုံ',
@@ -255,12 +265,13 @@ export default function App() {
 
   const openEditItem = (item) => {
     setEditingItem(item)
+    setItemFormError('')
     setItemForm({
       name: item.name,
-      category: item.category,
-      costPrice: String(item.costPrice),
-      sellPrice: String(item.sellPrice),
-      stock: String(item.stock),
+      category: item.category || 'မုန့်မျိုးစုံ',
+      costPrice: String(item.costPrice ?? ''),
+      sellPrice: String(item.sellPrice ?? ''),
+      stock: String(item.stock ?? ''),
       emoji: item.emoji || '🍪',
     })
     setItemModalOpen(true)
@@ -268,20 +279,55 @@ export default function App() {
 
   const handleSaveItem = async (e) => {
     e.preventDefault()
-    if (!itemForm.name.trim() || saving) return
+    if (saving) return
+    setItemFormError('')
+
+    const cleanName = itemForm.name.trim()
+    const cleanCost = normalizeDigits(itemForm.costPrice)
+    const cleanSell = normalizeDigits(itemForm.sellPrice)
+    const cleanStock = normalizeDigits(itemForm.stock)
+
+    if (!cleanName) {
+      setItemFormError('ပစ္စည်းအမည် ထည့်ပေးပါ။')
+      return
+    }
+    if (!cleanSell || !/^\d+$/.test(cleanSell)) {
+      setItemFormError('ရောင်းဈေးကို ဂဏန်းဖြင့် မှန်ကန်စွာ ထည့်ပေးပါ (ဥပမာ - 900)။')
+      return
+    }
+    if (cleanCost && !/^\d+$/.test(cleanCost)) {
+      setItemFormError('အရင်းဈေးကို ဂဏန်းဖြင့် မှန်ကန်စွာ ထည့်ပေးပါ (ဥပမာ - 600)။')
+      return
+    }
+    if (cleanStock && !/^\d+$/.test(cleanStock)) {
+      setItemFormError('လက်ကျန်အရေအတွက်ကို ဂဏန်းဖြင့် ထည့်ပေးပါ။')
+      return
+    }
+
     setSaving(true)
     try {
-      await upsertItem({
+      const res = await upsertItem({
         id: editingItem?.id,
-        ...itemForm,
+        name: cleanName,
+        category: itemForm.category || 'မုန့်မျိုးစုံ',
+        costPrice: toSafeInt(cleanCost || 0),
+        sellPrice: toSafeInt(cleanSell),
+        stock: toSafeInt(cleanStock || 0),
+        emoji: itemForm.emoji || '🍪',
       })
       await loadAll()
       setItemModalOpen(false)
-      showToast(
-        editingItem
-          ? '✓ ပစ္စည်းအချက်အလက် ပြင်ဆင်ပြီးပါပြီ'
-          : '✓ ပစ္စည်းအသစ် ထည့်ပြီးပါပြီ'
-      )
+      if (res?.cloudSynced === false && res?.reason && res.reason !== 'local-only') {
+        showToast('✓ စက်ထဲသိမ်းပြီး (အင်တာနက်ရရင် Cloud ပေါ် အလိုအလျောက် တက်ပါမယ်)')
+      } else {
+        showToast(
+          editingItem
+            ? '✓ ပစ္စည်းအချက်အလက် ပြင်ဆင်ပြီးပါပြီ'
+            : '✓ ပစ္စည်းအသစ် ထည့်ပြီးပါပြီ'
+        )
+      }
+    } catch {
+      setItemFormError('သိမ်းဆည်းရာတွင် အမှားဖြစ်သွားပါသည်။ ထပ်စမ်းကြည့်ပါ။')
     } finally {
       setSaving(false)
     }
@@ -1197,17 +1243,23 @@ export default function App() {
               {editingItem ? 'ပစ္စည်းအချက်အလက် ပြင်ရန်' : 'ပစ္စည်းအသစ် ထည့်ရန်'}
             </h3>
 
+            {itemFormError && (
+              <div className="p-3 rounded-xl bg-rose-500/15 border border-rose-500/35 text-rose-200 text-xs font-semibold">
+                ⚠️ {itemFormError}
+              </div>
+            )}
+
             <div>
               <label className="text-xs font-bold text-zinc-400 block mb-1">
                 ပစ္စည်းအမည် *
               </label>
               <input
-                required
                 type="text"
                 value={itemForm.name}
-                onChange={(e) =>
+                onChange={(e) => {
+                  setItemFormError('')
                   setItemForm({ ...itemForm, name: e.target.value })
-                }
+                }}
                 placeholder="ဥပမာ - မားမားခေါက်ဆွဲ / ကော်ဖီမစ်"
                 className="w-full px-3.5 py-2.5 rounded-xl bg-[#0A0D0B] border border-white/15 text-sm text-white outline-none focus:border-lime-400"
               />
@@ -1216,16 +1268,16 @@ export default function App() {
             <div className="grid grid-cols-2 gap-3">
               <div>
                 <label className="text-xs font-bold text-zinc-400 block mb-1">
-                  အရင်းဈေး (Ks) *
+                  အရင်းဈေး (Ks)
                 </label>
                 <input
-                  required
-                  type="number"
-                  min="0"
+                  type="text"
+                  inputMode="numeric"
                   value={itemForm.costPrice}
-                  onChange={(e) =>
+                  onChange={(e) => {
+                    setItemFormError('')
                     setItemForm({ ...itemForm, costPrice: e.target.value })
-                  }
+                  }}
                   placeholder="600"
                   className="w-full px-3.5 py-2.5 rounded-xl bg-[#0A0D0B] border border-white/15 text-sm text-white outline-none focus:border-lime-400"
                 />
@@ -1235,13 +1287,13 @@ export default function App() {
                   ရောင်းဈေး (Ks) *
                 </label>
                 <input
-                  required
-                  type="number"
-                  min="0"
+                  type="text"
+                  inputMode="numeric"
                   value={itemForm.sellPrice}
-                  onChange={(e) =>
+                  onChange={(e) => {
+                    setItemFormError('')
                     setItemForm({ ...itemForm, sellPrice: e.target.value })
-                  }
+                  }}
                   placeholder="900"
                   className="w-full px-3.5 py-2.5 rounded-xl bg-[#0A0D0B] border border-white/15 text-sm text-white outline-none focus:border-lime-400"
                 />
@@ -1251,16 +1303,16 @@ export default function App() {
             <div className="grid grid-cols-2 gap-3">
               <div>
                 <label className="text-xs font-bold text-zinc-400 block mb-1">
-                  လက်ကျန်အရေအတွက် *
+                  လက်ကျန်အရေအတွက်
                 </label>
                 <input
-                  required
-                  type="number"
-                  min="0"
+                  type="text"
+                  inputMode="numeric"
                   value={itemForm.stock}
-                  onChange={(e) =>
+                  onChange={(e) => {
+                    setItemFormError('')
                     setItemForm({ ...itemForm, stock: e.target.value })
-                  }
+                  }}
                   placeholder="10"
                   className="w-full px-3.5 py-2.5 rounded-xl bg-[#0A0D0B] border border-white/15 text-sm text-white outline-none focus:border-lime-400"
                 />
