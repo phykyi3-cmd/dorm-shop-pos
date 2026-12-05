@@ -5,6 +5,9 @@ const KEYS = {
   ITEMS: 'dorm_pos_items_v1',
   SALES: 'dorm_pos_sales_v1',
   SHOP: 'dorm_pos_shop_v1',
+  LEGACY_ITEMS_V2: 'dorm_pos_items_v2',
+  LEGACY_SALES_V2: 'dorm_pos_sales_v2',
+  LEGACY_SHOP_V2: 'dorm_pos_shop_v2',
   KNOWN_ITEM_IDS: 'dorm_pos_known_item_ids_v1',
   KNOWN_SALE_IDS: 'dorm_pos_known_sale_ids_v1',
 }
@@ -91,13 +94,47 @@ function readLocal(key, fallback) {
 function writeLocal(key, val) {
   try {
     localStorage.setItem(key, JSON.stringify(val))
-    window.dispatchEvent(new Event('dorm-pos-local-update'))
   } catch (e) {
     console.error('localStorage write error:', e)
   }
 }
 
-function withTimeout(promise, ms = 6000) {
+function mergeById(primary, secondary) {
+  const map = new Map()
+  for (const x of [...(primary || []), ...(secondary || [])]) {
+    if (x && x.id && !map.has(String(x.id))) {
+      map.set(String(x.id), { ...x, id: String(x.id) })
+    }
+  }
+  return [...map.values()]
+}
+
+// Synchronous local readers for 0ms instant startup (never flash empty screen!)
+export function getLocalShopInstant() {
+  return readLocal(KEYS.SHOP, readLocal(KEYS.LEGACY_SHOP_V2, DEFAULT_SHOP))
+}
+
+export function getLocalItemsInstant() {
+  const v1 = readLocal(KEYS.ITEMS, [])
+  const v2 = readLocal(KEYS.LEGACY_ITEMS_V2, [])
+  const merged = mergeById(v1, v2)
+  if (v2.length > 0 && merged.length > v1.length) {
+    writeLocal(KEYS.ITEMS, merged)
+  }
+  return merged
+}
+
+export function getLocalSalesInstant() {
+  const v1 = readLocal(KEYS.SALES, [])
+  const v2 = readLocal(KEYS.LEGACY_SALES_V2, [])
+  const merged = mergeById(v1, v2)
+  if (v2.length > 0 && merged.length > v1.length) {
+    writeLocal(KEYS.SALES, merged)
+  }
+  return merged
+}
+
+function withTimeout(promise, ms = 12000) {
   return Promise.race([
     promise,
     new Promise((_, reject) =>
@@ -139,9 +176,9 @@ export function ensureLocalMigratedToCloud() {
   if (inFlightMigration) return inFlightMigration
 
   inFlightMigration = (async () => {
-    const localItems = readLocal(KEYS.ITEMS, [])
-    const localSales = readLocal(KEYS.SALES, [])
-    const localShop = readLocal(KEYS.SHOP, null)
+    const localItems = getLocalItemsInstant()
+    const localSales = getLocalSalesInstant()
+    const localShop = getLocalShopInstant()
     const knownItemIds = new Set(readLocal(KEYS.KNOWN_ITEM_IDS, []))
     const knownSaleIds = new Set(readLocal(KEYS.KNOWN_SALE_IDS, []))
 
@@ -154,15 +191,20 @@ export function ensureLocalMigratedToCloud() {
         Promise.all([
           supabase.from('pos_items').select('id'),
           supabase.from('pos_sales').select('id'),
-        ])
+        ]),
+        15000
       )
 
       const cloudItemIds = new Set((cloudItemRows || []).map((r) => r.id))
       const cloudSaleIds = new Set((cloudSaleRows || []).map((r) => r.id))
 
-      const itemsToUpload = localItems.filter(
-        (it) => !cloudItemIds.has(String(it.id)) && !knownItemIds.has(String(it.id))
+      const itemsToUpload = mergeById(
+        localItems.filter(
+          (it) => !cloudItemIds.has(String(it.id)) && !knownItemIds.has(String(it.id))
+        ),
+        []
       )
+
       if (itemsToUpload.length > 0) {
         if (localShop?.name && cloudItemIds.size === 0) {
           await withTimeout(
@@ -174,24 +216,37 @@ export function ensureLocalMigratedToCloud() {
         }
         const rows = itemsToUpload.map((it) => ({
           id: String(it.id),
-          name: String(it.name || 'Unnamed'),
+          name: String(it.name || 'Unnamed').trim() || 'Unnamed',
           category: it.category || 'မုန့်မျိုးစုံ',
           cost_price: toSafeInt(it.costPrice),
           sell_price: toSafeInt(it.sellPrice),
           stock: toSafeInt(it.stock),
           emoji: it.emoji || '🍪',
         }))
-        const { error } = await withTimeout(supabase.from('pos_items').upsert(rows))
+        const { error } = await withTimeout(
+          supabase.from('pos_items').upsert(rows),
+          15000
+        )
         if (!error) {
           rows.forEach((r) => knownItemIds.add(r.id))
           writeLocal(KEYS.KNOWN_ITEM_IDS, [...knownItemIds])
         } else {
-          console.error('pos_items migration error:', error)
+          // Fallback: upload row-by-row so 1 problematic row never blocks others
+          for (const r of rows) {
+            const { error: singleErr } = await withTimeout(
+              supabase.from('pos_items').upsert(r)
+            )
+            if (!singleErr) knownItemIds.add(r.id)
+          }
+          writeLocal(KEYS.KNOWN_ITEM_IDS, [...knownItemIds])
         }
       }
 
-      const salesToUpload = localSales.filter(
-        (s) => !cloudSaleIds.has(String(s.id)) && !knownSaleIds.has(String(s.id))
+      const salesToUpload = mergeById(
+        localSales.filter(
+          (s) => !cloudSaleIds.has(String(s.id)) && !knownSaleIds.has(String(s.id))
+        ),
+        []
       )
       if (salesToUpload.length > 0) {
         const sRows = salesToUpload.map((s) => ({
@@ -200,17 +255,26 @@ export function ensureLocalMigratedToCloud() {
           payment_method: s.paymentMethod || 'လက်ငင်း',
           is_paid: Boolean(s.isPaid ?? true),
           note: s.note || '',
-          items: s.items || [],
+          items: Array.isArray(s.items) ? s.items : [],
           total_revenue: toSafeInt(s.totalRevenue),
           total_cost: toSafeInt(s.totalCost),
           total_profit: toSafeInt(s.totalProfit),
         }))
-        const { error } = await withTimeout(supabase.from('pos_sales').upsert(sRows))
+        const { error } = await withTimeout(
+          supabase.from('pos_sales').upsert(sRows),
+          15000
+        )
         if (!error) {
           sRows.forEach((r) => knownSaleIds.add(r.id))
           writeLocal(KEYS.KNOWN_SALE_IDS, [...knownSaleIds])
         } else {
-          console.error('pos_sales migration error:', error)
+          for (const r of sRows) {
+            const { error: singleErr } = await withTimeout(
+              supabase.from('pos_sales').upsert(r)
+            )
+            if (!singleErr) knownSaleIds.add(r.id)
+          }
+          writeLocal(KEYS.KNOWN_SALE_IDS, [...knownSaleIds])
         }
       }
     } catch (e) {
@@ -239,7 +303,7 @@ export async function fetchShop() {
       console.error('fetchShop fallback to local:', e)
     }
   }
-  return readLocal(KEYS.SHOP, DEFAULT_SHOP)
+  return getLocalShopInstant()
 }
 
 export async function updateShopName(name) {
@@ -263,7 +327,7 @@ export async function updateShopName(name) {
 // --- ITEMS ---
 export async function fetchItems() {
   await ensureLocalMigratedToCloud()
-  const localItems = readLocal(KEYS.ITEMS, [])
+  const localItems = getLocalItemsInstant()
   if (isSupabaseConfigured) {
     try {
       const { data, error } = await withTimeout(
@@ -280,7 +344,7 @@ export async function fetchItems() {
         const unsyncedLocal = localItems.filter(
           (it) => !cloudIds.has(it.id) && !knownIds.has(it.id)
         )
-        const merged = [...unsyncedLocal, ...mapped]
+        const merged = mergeById(unsyncedLocal, mapped)
 
         if (mapped.length > 0) {
           writeLocal(
@@ -310,8 +374,7 @@ export async function upsertItem(item) {
     emoji: item.emoji || '🍪',
   }
 
-  // Always save to localStorage first so item is NEVER lost!
-  const list = readLocal(KEYS.ITEMS, [])
+  const list = getLocalItemsInstant()
   const mapped = mapItemFromDb({ ...dbRow, created_at: new Date().toISOString() })
   const exists = list.some((x) => x.id === id)
   writeLocal(
@@ -334,14 +397,14 @@ export async function upsertItem(item) {
     writeLocal(KEYS.KNOWN_ITEM_IDS, [...known])
     return { cloudSynced: true }
   } catch (e) {
-    console.error('upsertItem network error (kept in localStorage for auto-sync):', e)
+    console.error('upsertItem network error:', e)
     return { cloudSynced: false, reason: e?.message || 'network' }
   }
 }
 
 export async function adjustItemStock(id, newStock) {
   const safeStock = toSafeInt(newStock)
-  const list = readLocal(KEYS.ITEMS, [])
+  const list = getLocalItemsInstant()
   writeLocal(
     KEYS.ITEMS,
     list.map((x) => (x.id === id ? { ...x, stock: safeStock } : x))
@@ -358,7 +421,7 @@ export async function adjustItemStock(id, newStock) {
 }
 
 export async function removeItem(id) {
-  const list = readLocal(KEYS.ITEMS, [])
+  const list = getLocalItemsInstant()
   writeLocal(
     KEYS.ITEMS,
     list.filter((x) => x.id !== id)
@@ -375,7 +438,7 @@ export async function removeItem(id) {
 // --- SALES ---
 export async function fetchSales() {
   await ensureLocalMigratedToCloud()
-  const localSales = readLocal(KEYS.SALES, [])
+  const localSales = getLocalSalesInstant()
   if (isSupabaseConfigured) {
     try {
       const { data, error } = await withTimeout(
@@ -392,7 +455,7 @@ export async function fetchSales() {
         const unsyncedLocal = localSales.filter(
           (s) => !cloudIds.has(s.id) && !knownIds.has(s.id)
         )
-        const merged = [...unsyncedLocal, ...mapped]
+        const merged = mergeById(unsyncedLocal, mapped)
 
         if (mapped.length > 0) {
           writeLocal(
@@ -424,7 +487,7 @@ export async function recordSale(sale, currentItems) {
     total_profit: toSafeInt(sale.totalProfit),
   }
 
-  const sales = readLocal(KEYS.SALES, [])
+  const sales = getLocalSalesInstant()
   writeLocal(KEYS.SALES, [mapSaleFromDb(dbRow), ...sales])
   const nextItems = currentItems.map((it) => {
     const sold = (sale.items || []).find((x) => x.id === it.id)
@@ -464,7 +527,7 @@ export async function recordSale(sale, currentItems) {
 }
 
 export async function deleteSaleAndRestoreStock(sale, currentItems) {
-  const sales = readLocal(KEYS.SALES, [])
+  const sales = getLocalSalesInstant()
   writeLocal(
     KEYS.SALES,
     sales.filter((s) => s.id !== sale.id)
@@ -495,7 +558,7 @@ export async function deleteSaleAndRestoreStock(sale, currentItems) {
 }
 
 export async function markSalePaid(saleId) {
-  const sales = readLocal(KEYS.SALES, [])
+  const sales = getLocalSalesInstant()
   writeLocal(
     KEYS.SALES,
     sales.map((s) =>
@@ -519,31 +582,29 @@ export async function markSalePaid(saleId) {
 }
 
 export function subscribePosAll(onChange) {
-  if (isSupabaseConfigured) {
-    const channel = supabase
-      .channel('dorm-pos-realtime')
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'pos_shop' }, () =>
-        onChange()
-      )
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'pos_items' }, () =>
-        onChange()
-      )
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'pos_sales' }, () =>
-        onChange()
-      )
-      .subscribe()
+  let timer = null
+  const debounced = () => {
+    clearTimeout(timer)
+    timer = setTimeout(() => onChange(), 250)
+  }
+  window.addEventListener('storage', debounced)
+  window.addEventListener('online', debounced)
 
-    return () => {
-      supabase.removeChannel(channel)
-    }
+  let channel = null
+  if (isSupabaseConfigured) {
+    channel = supabase
+      .channel('dorm-pos-realtime')
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'pos_shop' }, debounced)
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'pos_items' }, debounced)
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'pos_sales' }, debounced)
+      .subscribe()
   }
 
-  const handler = () => onChange()
-  window.addEventListener('storage', handler)
-  window.addEventListener('dorm-pos-local-update', handler)
   return () => {
-    window.removeEventListener('storage', handler)
-    window.removeEventListener('dorm-pos-local-update', handler)
+    clearTimeout(timer)
+    window.removeEventListener('storage', debounced)
+    window.removeEventListener('online', debounced)
+    if (channel) supabase.removeChannel(channel)
   }
 }
 

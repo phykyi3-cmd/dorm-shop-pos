@@ -33,6 +33,9 @@ import {
   fetchShop,
   formatMMK,
   formatTime,
+  getLocalItemsInstant,
+  getLocalSalesInstant,
+  getLocalShopInstant,
   markSalePaid,
   normalizeDigits,
   recordSale,
@@ -51,11 +54,14 @@ const PROFIT_PIN = import.meta.env.VITE_POS_PIN || '9856'
 
 export default function App() {
   const [tab, setTab] = useState('sell') // sell | stock | report
-  const [items, setItems] = useState([])
-  const [sales, setSales] = useState([])
-  const [shop, setShop] = useState(DEFAULT_SHOP)
+  const [items, setItems] = useState(() => getLocalItemsInstant())
+  const [sales, setSales] = useState(() => getLocalSalesInstant())
+  const [shop, setShop] = useState(() => getLocalShopInstant())
+  const [initialLoading, setInitialLoading] = useState(
+    () => isSupabaseConfigured && getLocalItemsInstant().length === 0
+  )
   const [editingShopName, setEditingShopName] = useState(false)
-  const [shopNameInput, setShopNameInput] = useState(DEFAULT_SHOP.name)
+  const [shopNameInput, setShopNameInput] = useState(() => getLocalShopInstant().name)
   const [saving, setSaving] = useState(false)
 
   // Profit Vault Passcode State (ALWAYS locked by default; auto-locks when leaving Report tab!)
@@ -96,14 +102,18 @@ export default function App() {
   const [reportMonth, setReportMonth] = useState(thisMonthKey)
 
   const loadAll = useCallback(async () => {
-    const [s, it, sl] = await Promise.all([
-      fetchShop(),
-      fetchItems(),
-      fetchSales(),
-    ])
-    setShop(s)
-    setItems(it)
-    setSales(sl)
+    try {
+      const [s, it, sl] = await Promise.all([
+        fetchShop(),
+        fetchItems(),
+        fetchSales(),
+      ])
+      setShop(s)
+      setItems(it)
+      setSales(sl)
+    } finally {
+      setInitialLoading(false)
+    }
   }, [])
 
   useEffect(() => {
@@ -533,7 +543,14 @@ export default function App() {
               })}
             </div>
 
-            {items.length === 0 ? (
+            {initialLoading && items.length === 0 ? (
+              <div className="bg-[#131815] rounded-3xl p-10 border border-white/10 text-center space-y-2">
+                <div className="text-3xl animate-pulse">☁️</div>
+                <p className="text-xs font-bold text-lime-300">
+                  စာရင်းများ ဖတ်ယူနေပါသည်...
+                </p>
+              </div>
+            ) : items.length === 0 ? (
               <div className="bg-[#131815] rounded-3xl p-8 border border-lime-400/25 text-center space-y-3">
                 <div className="text-5xl">🛍️</div>
                 <h2 className="font-extrabold text-base text-white">
@@ -658,7 +675,14 @@ export default function App() {
               </button>
             </div>
 
-            {items.length === 0 ? (
+            {initialLoading && items.length === 0 ? (
+              <div className="bg-[#131815] rounded-3xl p-10 border border-white/10 text-center space-y-2">
+                <div className="text-3xl animate-pulse">☁️</div>
+                <p className="text-xs font-bold text-lime-300">
+                  စာရင်းများ ဖတ်ယူနေပါသည်...
+                </p>
+              </div>
+            ) : items.length === 0 ? (
               <div className="bg-[#131815] rounded-3xl p-10 border border-white/10 text-center text-xs text-zinc-400">
                 ပစ္စည်းမထည့်ရသေးပါ။ အပေါ်က &ldquo;ပစ္စည်းအသစ်ထည့်မယ်&rdquo; ကို နှိပ်ပြီး စထည့်နိုင်ပါတယ်။
               </div>
