@@ -1,11 +1,10 @@
 import { supabase, isSupabaseConfigured } from './supabase'
 
-// IMPORTANT: Keep exact v1 localStorage keys so existing tablet data is NEVER lost!
+// IMPORTANT: NEVER change these v1 keys so existing device data is preserved across all updates!
 const KEYS = {
   ITEMS: 'dorm_pos_items_v1',
   SALES: 'dorm_pos_sales_v1',
   SHOP: 'dorm_pos_shop_v1',
-  MIGRATED: 'dorm_pos_migrated_to_cloud_v1',
 }
 
 export const ITEM_CATEGORIES = [
@@ -95,49 +94,51 @@ function mapSaleFromDb(row) {
   }
 }
 
-// Safely migrate existing tablet localStorage items/sales to Supabase on first cloud load (ZERO data loss!)
-let migrationChecked = false
-export async function ensureLocalMigratedToCloud() {
-  if (!isSupabaseConfigured || migrationChecked) return
-  migrationChecked = true
+// Bulletproof race-free migration: shares one Promise across all concurrent callers
+// and self-heals whenever localStorage has items/sales while Cloud is empty!
+let inFlightMigration = null
+export function ensureLocalMigratedToCloud() {
+  if (!isSupabaseConfigured) return Promise.resolve()
+  if (inFlightMigration) return inFlightMigration
 
-  const alreadyMigrated = localStorage.getItem(KEYS.MIGRATED) === '1'
-  const localItems = readLocal(KEYS.ITEMS, [])
-  const localSales = readLocal(KEYS.SALES, [])
-  const localShop = readLocal(KEYS.SHOP, null)
+  inFlightMigration = (async () => {
+    const localItems = readLocal(KEYS.ITEMS, [])
+    const localSales = readLocal(KEYS.SALES, [])
+    const localShop = readLocal(KEYS.SHOP, null)
 
-  if (alreadyMigrated || (localItems.length === 0 && localSales.length === 0)) {
-    return
-  }
+    if (localItems.length === 0 && localSales.length === 0) {
+      return
+    }
 
-  try {
-    const { data: cloudItems } = await supabase
-      .from('pos_items')
-      .select('id')
-      .limit(1)
+    try {
+      const [{ data: cloudItems }, { data: cloudSales }] = await Promise.all([
+        supabase.from('pos_items').select('id').limit(1),
+        supabase.from('pos_sales').select('id').limit(1),
+      ])
 
-    if (!cloudItems || cloudItems.length === 0) {
-      if (localShop?.name) {
-        await supabase
-          .from('pos_shop')
-          .update({ name: localShop.name, updated_at: new Date().toISOString() })
-          .eq('id', 1)
-      }
-      if (localItems.length > 0) {
+      if ((!cloudItems || cloudItems.length === 0) && localItems.length > 0) {
+        if (localShop?.name) {
+          await supabase
+            .from('pos_shop')
+            .update({ name: localShop.name, updated_at: new Date().toISOString() })
+            .eq('id', 1)
+        }
         const rows = localItems.map((it) => ({
-          id: it.id,
-          name: it.name,
+          id: String(it.id),
+          name: String(it.name || ''),
           category: it.category || 'မုန့်မျိုးစုံ',
           cost_price: Number(it.costPrice || 0),
           sell_price: Number(it.sellPrice || 0),
           stock: Number(it.stock || 0),
           emoji: it.emoji || '🍪',
         }))
-        await supabase.from('pos_items').upsert(rows)
+        const { error } = await supabase.from('pos_items').upsert(rows)
+        if (error) console.error('pos_items migration error:', error)
       }
-      if (localSales.length > 0) {
+
+      if ((!cloudSales || cloudSales.length === 0) && localSales.length > 0) {
         const sRows = localSales.map((s) => ({
-          id: s.id,
+          id: String(s.id),
           created_at: s.createdAt || new Date().toISOString(),
           payment_method: s.paymentMethod || 'လက်ငင်း',
           is_paid: Boolean(s.isPaid ?? true),
@@ -147,13 +148,17 @@ export async function ensureLocalMigratedToCloud() {
           total_cost: Number(s.totalCost || 0),
           total_profit: Number(s.totalProfit || 0),
         }))
-        await supabase.from('pos_sales').upsert(sRows)
+        const { error } = await supabase.from('pos_sales').upsert(sRows)
+        if (error) console.error('pos_sales migration error:', error)
       }
+    } catch (e) {
+      console.error('Migration error (local data kept intact):', e)
+    } finally {
+      inFlightMigration = null
     }
-    localStorage.setItem(KEYS.MIGRATED, '1')
-  } catch (e) {
-    console.error('Migration check failed, keeping local data intact:', e)
-  }
+  })()
+
+  return inFlightMigration
 }
 
 // --- SHOP ---
@@ -188,6 +193,7 @@ export async function updateShopName(name) {
 // --- ITEMS ---
 export async function fetchItems() {
   await ensureLocalMigratedToCloud()
+  const localItems = readLocal(KEYS.ITEMS, [])
   if (isSupabaseConfigured) {
     const { data, error } = await supabase
       .from('pos_items')
@@ -195,11 +201,15 @@ export async function fetchItems() {
       .order('created_at', { ascending: false })
     if (!error && data) {
       const mapped = data.map(mapItemFromDb)
+      // Safety net: NEVER hide existing local items behind an empty cloud response
+      if (mapped.length === 0 && localItems.length > 0) {
+        return localItems
+      }
       if (mapped.length > 0) writeLocal(KEYS.ITEMS, mapped)
       return mapped
     }
   }
-  return readLocal(KEYS.ITEMS, [])
+  return localItems
 }
 
 export async function upsertItem(item) {
@@ -254,6 +264,7 @@ export async function removeItem(id) {
 // --- SALES ---
 export async function fetchSales() {
   await ensureLocalMigratedToCloud()
+  const localSales = readLocal(KEYS.SALES, [])
   if (isSupabaseConfigured) {
     const { data, error } = await supabase
       .from('pos_sales')
@@ -261,11 +272,14 @@ export async function fetchSales() {
       .order('created_at', { ascending: false })
     if (!error && data) {
       const mapped = data.map(mapSaleFromDb)
+      if (mapped.length === 0 && localSales.length > 0) {
+        return localSales
+      }
       if (mapped.length > 0) writeLocal(KEYS.SALES, mapped)
       return mapped
     }
   }
-  return readLocal(KEYS.SALES, [])
+  return localSales
 }
 
 export async function recordSale(sale, currentItems) {
@@ -372,6 +386,75 @@ export function subscribePosAll(onChange) {
   return () => {
     window.removeEventListener('storage', handler)
     window.removeEventListener('dorm-pos-local-update', handler)
+  }
+}
+
+// --- PERMANENT JSON BACKUP & RESTORE ---
+export function exportFullBackupJSON(shop, items, sales) {
+  const payload = {
+    version: 1,
+    exportedAt: new Date().toISOString(),
+    shop,
+    items,
+    sales,
+  }
+  const blob = new Blob([JSON.stringify(payload, null, 2)], {
+    type: 'application/json',
+  })
+  const url = URL.createObjectURL(blob)
+  const link = document.createElement('a')
+  link.href = url
+  link.download = `dorm-shop-backup-${toLocalDateKey()}.json`
+  link.click()
+  URL.revokeObjectURL(url)
+}
+
+export async function restoreFullBackupJSON(backupData) {
+  if (!backupData || !Array.isArray(backupData.items)) {
+    throw new Error('Invalid backup file')
+  }
+  const shop = backupData.shop?.name ? backupData.shop : DEFAULT_SHOP
+  const items = backupData.items || []
+  const sales = backupData.sales || []
+
+  writeLocal(KEYS.SHOP, shop)
+  writeLocal(KEYS.ITEMS, items)
+  writeLocal(KEYS.SALES, sales)
+
+  if (isSupabaseConfigured) {
+    await supabase
+      .from('pos_shop')
+      .update({ name: shop.name, updated_at: new Date().toISOString() })
+      .eq('id', 1)
+
+    if (items.length > 0) {
+      await supabase.from('pos_items').upsert(
+        items.map((it) => ({
+          id: String(it.id),
+          name: String(it.name || ''),
+          category: it.category || 'မုန့်မျိုးစုံ',
+          cost_price: Number(it.costPrice || 0),
+          sell_price: Number(it.sellPrice || 0),
+          stock: Number(it.stock || 0),
+          emoji: it.emoji || '🍪',
+        }))
+      )
+    }
+    if (sales.length > 0) {
+      await supabase.from('pos_sales').upsert(
+        sales.map((s) => ({
+          id: String(s.id),
+          created_at: s.createdAt || new Date().toISOString(),
+          payment_method: s.paymentMethod || 'လက်ငင်း',
+          is_paid: Boolean(s.isPaid ?? true),
+          note: s.note || '',
+          items: s.items || [],
+          total_revenue: Number(s.totalRevenue || 0),
+          total_cost: Number(s.totalCost || 0),
+          total_profit: Number(s.totalProfit || 0),
+        }))
+      )
+    }
   }
 }
 

@@ -18,6 +18,7 @@ import {
   Lock,
   Unlock,
   Cloud,
+  Upload,
 } from 'lucide-react'
 import {
   DEFAULT_SHOP,
@@ -25,6 +26,7 @@ import {
   QUICK_EMOJIS,
   adjustItemStock,
   deleteSaleAndRestoreStock,
+  exportFullBackupJSON,
   exportSalesCSV,
   fetchItems,
   fetchSales,
@@ -34,6 +36,7 @@ import {
   markSalePaid,
   recordSale,
   removeItem,
+  restoreFullBackupJSON,
   subscribePosAll,
   toLocalDateKey,
   toLocalMonthKey,
@@ -362,6 +365,22 @@ export default function App() {
     const next = await updateShopName(shopNameInput)
     setShop(next)
     setEditingShopName(false)
+  }
+
+  const handleRestoreFile = async (e) => {
+    const file = e.target.files?.[0]
+    if (!file) return
+    try {
+      const text = await file.text()
+      const parsed = JSON.parse(text)
+      await restoreFullBackupJSON(parsed)
+      await loadAll()
+      showToast('✓ Backup Data အားလုံး ပြန်တင်ပြီးပါပြီ!')
+    } catch {
+      showToast('✗ Backup ဖိုင် မမှန်ကန်ပါ။')
+    } finally {
+      e.target.value = ''
+    }
   }
 
   return (
@@ -826,6 +845,26 @@ export default function App() {
                       {formatMMK(reportData.cost)}
                     </div>
                   </div>
+                </div>
+
+                {/* Permanent JSON Backup / Restore buttons */}
+                <div className="flex flex-wrap gap-2 pt-1 border-t border-white/10">
+                  <button
+                    type="button"
+                    onClick={() => exportFullBackupJSON(shop, items, sales)}
+                    className="px-3 py-1.5 rounded-xl bg-white/10 hover:bg-white/15 text-zinc-200 text-[11px] font-bold flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <Download className="w-3.5 h-3.5" /> Backup သိမ်းမယ် (.json)
+                  </button>
+                  <label className="px-3 py-1.5 rounded-xl bg-white/10 hover:bg-white/15 text-zinc-200 text-[11px] font-bold flex items-center gap-1.5 cursor-pointer">
+                    <Upload className="w-3.5 h-3.5" /> Backup ပြန်တင်မယ်
+                    <input
+                      type="file"
+                      accept=".json,application/json"
+                      onChange={handleRestoreFile}
+                      className="hidden"
+                    />
+                  </label>
                 </div>
               </div>
             )}
