@@ -1,9 +1,11 @@
 import { supabase, isSupabaseConfigured } from './supabase'
 
+// IMPORTANT: Keep exact v1 localStorage keys so existing tablet data is NEVER lost!
 const KEYS = {
-  ITEMS: 'dorm_pos_items_v2',
-  SALES: 'dorm_pos_sales_v2',
-  SHOP: 'dorm_pos_shop_v2',
+  ITEMS: 'dorm_pos_items_v1',
+  SALES: 'dorm_pos_sales_v1',
+  SHOP: 'dorm_pos_shop_v1',
+  MIGRATED: 'dorm_pos_migrated_to_cloud_v1',
 }
 
 export const ITEM_CATEGORIES = [
@@ -66,7 +68,6 @@ function writeLocal(key, val) {
   }
 }
 
-// --- MAPPERS ---
 function mapItemFromDb(row) {
   return {
     id: row.id,
@@ -94,40 +95,109 @@ function mapSaleFromDb(row) {
   }
 }
 
+// Safely migrate existing tablet localStorage items/sales to Supabase on first cloud load (ZERO data loss!)
+let migrationChecked = false
+export async function ensureLocalMigratedToCloud() {
+  if (!isSupabaseConfigured || migrationChecked) return
+  migrationChecked = true
+
+  const alreadyMigrated = localStorage.getItem(KEYS.MIGRATED) === '1'
+  const localItems = readLocal(KEYS.ITEMS, [])
+  const localSales = readLocal(KEYS.SALES, [])
+  const localShop = readLocal(KEYS.SHOP, null)
+
+  if (alreadyMigrated || (localItems.length === 0 && localSales.length === 0)) {
+    return
+  }
+
+  try {
+    const { data: cloudItems } = await supabase
+      .from('pos_items')
+      .select('id')
+      .limit(1)
+
+    if (!cloudItems || cloudItems.length === 0) {
+      if (localShop?.name) {
+        await supabase
+          .from('pos_shop')
+          .update({ name: localShop.name, updated_at: new Date().toISOString() })
+          .eq('id', 1)
+      }
+      if (localItems.length > 0) {
+        const rows = localItems.map((it) => ({
+          id: it.id,
+          name: it.name,
+          category: it.category || 'မုန့်မျိုးစုံ',
+          cost_price: Number(it.costPrice || 0),
+          sell_price: Number(it.sellPrice || 0),
+          stock: Number(it.stock || 0),
+          emoji: it.emoji || '🍪',
+        }))
+        await supabase.from('pos_items').upsert(rows)
+      }
+      if (localSales.length > 0) {
+        const sRows = localSales.map((s) => ({
+          id: s.id,
+          created_at: s.createdAt || new Date().toISOString(),
+          payment_method: s.paymentMethod || 'လက်ငင်း',
+          is_paid: Boolean(s.isPaid ?? true),
+          note: s.note || '',
+          items: s.items || [],
+          total_revenue: Number(s.totalRevenue || 0),
+          total_cost: Number(s.totalCost || 0),
+          total_profit: Number(s.totalProfit || 0),
+        }))
+        await supabase.from('pos_sales').upsert(sRows)
+      }
+    }
+    localStorage.setItem(KEYS.MIGRATED, '1')
+  } catch (e) {
+    console.error('Migration check failed, keeping local data intact:', e)
+  }
+}
+
 // --- SHOP ---
 export async function fetchShop() {
+  await ensureLocalMigratedToCloud()
   if (isSupabaseConfigured) {
     const { data, error } = await supabase
       .from('pos_shop')
       .select('*')
       .eq('id', 1)
       .single()
-    if (!error && data) return { name: data.name }
+    if (!error && data) {
+      writeLocal(KEYS.SHOP, { name: data.name })
+      return { name: data.name }
+    }
   }
   return readLocal(KEYS.SHOP, DEFAULT_SHOP)
 }
 
 export async function updateShopName(name) {
   const clean = name.trim() || DEFAULT_SHOP.name
+  writeLocal(KEYS.SHOP, { name: clean })
   if (isSupabaseConfigured) {
     await supabase
       .from('pos_shop')
       .update({ name: clean, updated_at: new Date().toISOString() })
       .eq('id', 1)
-  } else {
-    writeLocal(KEYS.SHOP, { name: clean })
   }
   return { name: clean }
 }
 
 // --- ITEMS ---
 export async function fetchItems() {
+  await ensureLocalMigratedToCloud()
   if (isSupabaseConfigured) {
     const { data, error } = await supabase
       .from('pos_items')
       .select('*')
       .order('created_at', { ascending: false })
-    if (!error && data) return data.map(mapItemFromDb)
+    if (!error && data) {
+      const mapped = data.map(mapItemFromDb)
+      if (mapped.length > 0) writeLocal(KEYS.ITEMS, mapped)
+      return mapped
+    }
   }
   return readLocal(KEYS.ITEMS, [])
 }
@@ -144,53 +214,56 @@ export async function upsertItem(item) {
     emoji: item.emoji || '🍪',
   }
 
+  const list = readLocal(KEYS.ITEMS, [])
+  const mapped = mapItemFromDb({ ...dbRow, created_at: new Date().toISOString() })
+  const exists = list.some((x) => x.id === id)
+  writeLocal(
+    KEYS.ITEMS,
+    exists ? list.map((x) => (x.id === id ? mapped : x)) : [mapped, ...list]
+  )
+
   if (isSupabaseConfigured) {
     const { error } = await supabase.from('pos_items').upsert(dbRow)
     if (error) throw error
-  } else {
-    const list = readLocal(KEYS.ITEMS, [])
-    const mapped = mapItemFromDb({ ...dbRow, created_at: new Date().toISOString() })
-    const exists = list.some((x) => x.id === id)
-    writeLocal(
-      KEYS.ITEMS,
-      exists ? list.map((x) => (x.id === id ? mapped : x)) : [mapped, ...list]
-    )
   }
 }
 
 export async function adjustItemStock(id, newStock) {
   const safeStock = Math.max(0, Number(newStock) || 0)
+  const list = readLocal(KEYS.ITEMS, [])
+  writeLocal(
+    KEYS.ITEMS,
+    list.map((x) => (x.id === id ? { ...x, stock: safeStock } : x))
+  )
   if (isSupabaseConfigured) {
     await supabase.from('pos_items').update({ stock: safeStock }).eq('id', id)
-  } else {
-    const list = readLocal(KEYS.ITEMS, [])
-    writeLocal(
-      KEYS.ITEMS,
-      list.map((x) => (x.id === id ? { ...x, stock: safeStock } : x))
-    )
   }
 }
 
 export async function removeItem(id) {
+  const list = readLocal(KEYS.ITEMS, [])
+  writeLocal(
+    KEYS.ITEMS,
+    list.filter((x) => x.id !== id)
+  )
   if (isSupabaseConfigured) {
     await supabase.from('pos_items').delete().eq('id', id)
-  } else {
-    const list = readLocal(KEYS.ITEMS, [])
-    writeLocal(
-      KEYS.ITEMS,
-      list.filter((x) => x.id !== id)
-    )
   }
 }
 
 // --- SALES ---
 export async function fetchSales() {
+  await ensureLocalMigratedToCloud()
   if (isSupabaseConfigured) {
     const { data, error } = await supabase
       .from('pos_sales')
       .select('*')
       .order('created_at', { ascending: false })
-    if (!error && data) return data.map(mapSaleFromDb)
+    if (!error && data) {
+      const mapped = data.map(mapSaleFromDb)
+      if (mapped.length > 0) writeLocal(KEYS.SALES, mapped)
+      return mapped
+    }
   }
   return readLocal(KEYS.SALES, [])
 }
@@ -208,10 +281,18 @@ export async function recordSale(sale, currentItems) {
     total_profit: Number(sale.totalProfit || 0),
   }
 
+  const sales = readLocal(KEYS.SALES, [])
+  writeLocal(KEYS.SALES, [mapSaleFromDb(dbRow), ...sales])
+  const nextItems = currentItems.map((it) => {
+    const sold = (sale.items || []).find((x) => x.id === it.id)
+    if (!sold) return it
+    return { ...it, stock: Math.max(0, Number(it.stock || 0) - Number(sold.qty || 0)) }
+  })
+  writeLocal(KEYS.ITEMS, nextItems)
+
   if (isSupabaseConfigured) {
     const { error } = await supabase.from('pos_sales').insert(dbRow)
     if (error) throw error
-    // Deduct stock for each sold item
     for (const sold of sale.items || []) {
       const existing = currentItems.find((x) => x.id === sold.id)
       if (existing) {
@@ -219,19 +300,22 @@ export async function recordSale(sale, currentItems) {
         await supabase.from('pos_items').update({ stock: nextStock }).eq('id', sold.id)
       }
     }
-  } else {
-    const sales = readLocal(KEYS.SALES, [])
-    writeLocal(KEYS.SALES, [mapSaleFromDb(dbRow), ...sales])
-    const nextItems = currentItems.map((it) => {
-      const sold = (sale.items || []).find((x) => x.id === it.id)
-      if (!sold) return it
-      return { ...it, stock: Math.max(0, Number(it.stock || 0) - Number(sold.qty || 0)) }
-    })
-    writeLocal(KEYS.ITEMS, nextItems)
   }
 }
 
 export async function deleteSaleAndRestoreStock(sale, currentItems) {
+  const sales = readLocal(KEYS.SALES, [])
+  writeLocal(
+    KEYS.SALES,
+    sales.filter((s) => s.id !== sale.id)
+  )
+  const restored = currentItems.map((it) => {
+    const sold = (sale.items || []).find((x) => x.id === it.id)
+    if (!sold) return it
+    return { ...it, stock: Number(it.stock || 0) + Number(sold.qty || 0) }
+  })
+  writeLocal(KEYS.ITEMS, restored)
+
   if (isSupabaseConfigured) {
     await supabase.from('pos_sales').delete().eq('id', sale.id)
     for (const sold of sale.items || []) {
@@ -241,41 +325,27 @@ export async function deleteSaleAndRestoreStock(sale, currentItems) {
         await supabase.from('pos_items').update({ stock: nextStock }).eq('id', sold.id)
       }
     }
-  } else {
-    const sales = readLocal(KEYS.SALES, [])
-    writeLocal(
-      KEYS.SALES,
-      sales.filter((s) => s.id !== sale.id)
-    )
-    const restored = currentItems.map((it) => {
-      const sold = (sale.items || []).find((x) => x.id === it.id)
-      if (!sold) return it
-      return { ...it, stock: Number(it.stock || 0) + Number(sold.qty || 0) }
-    })
-    writeLocal(KEYS.ITEMS, restored)
   }
 }
 
 export async function markSalePaid(saleId) {
+  const sales = readLocal(KEYS.SALES, [])
+  writeLocal(
+    KEYS.SALES,
+    sales.map((s) =>
+      s.id === saleId
+        ? { ...s, isPaid: true, paymentMethod: 'လက်ငင်း (ရှင်းပြီး)' }
+        : s
+    )
+  )
   if (isSupabaseConfigured) {
     await supabase
       .from('pos_sales')
       .update({ is_paid: true, payment_method: 'လက်ငင်း (ရှင်းပြီး)' })
       .eq('id', saleId)
-  } else {
-    const sales = readLocal(KEYS.SALES, [])
-    writeLocal(
-      KEYS.SALES,
-      sales.map((s) =>
-        s.id === saleId
-          ? { ...s, isPaid: true, paymentMethod: 'လက်ငင်း (ရှင်းပြီး)' }
-          : s
-      )
-    )
   }
 }
 
-// --- REALTIME SUBSCRIPTION ---
 export function subscribePosAll(onChange) {
   if (isSupabaseConfigured) {
     const channel = supabase
@@ -305,7 +375,6 @@ export function subscribePosAll(onChange) {
   }
 }
 
-// --- CSV EXPORT ---
 export function exportSalesCSV(sales, filename = 'dorm-shop-sales.csv') {
   const headers = [
     'Date',

@@ -15,8 +15,8 @@ import {
   AlertTriangle,
   Wallet,
   CheckCircle2,
-  ShieldCheck,
-  LogOut,
+  Lock,
+  Unlock,
   Cloud,
 } from 'lucide-react'
 import {
@@ -42,18 +42,9 @@ import {
 } from './lib/accountingStore'
 import { isSupabaseConfigured } from './lib/supabase'
 
-const POS_PIN = import.meta.env.VITE_POS_PIN || '9856'
+const PROFIT_PIN = import.meta.env.VITE_POS_PIN || '9856'
 
 export default function App() {
-  // 2-Person Private Passcode Gate
-  const [unlocked, setUnlocked] = useState(
-    () => localStorage.getItem('dorm_pos_unlocked_v1') === '1'
-  )
-  const [pinInput, setPinInput] = useState('')
-  const [pinError, setPinError] = useState('')
-  const [failedAttempts, setFailedAttempts] = useState(0)
-  const [lockUntil, setLockUntil] = useState(0)
-
   const [tab, setTab] = useState('sell') // sell | stock | report
   const [items, setItems] = useState([])
   const [sales, setSales] = useState([])
@@ -61,6 +52,14 @@ export default function App() {
   const [editingShopName, setEditingShopName] = useState(false)
   const [shopNameInput, setShopNameInput] = useState(DEFAULT_SHOP.name)
   const [saving, setSaving] = useState(false)
+
+  // Profit Vault Passcode State (ALWAYS locked by default; auto-locks when leaving Report tab!)
+  const [profitUnlocked, setProfitUnlocked] = useState(false)
+  const [pinModalOpen, setPinModalOpen] = useState(false)
+  const [pinInput, setPinInput] = useState('')
+  const [pinError, setPinError] = useState('')
+  const [failedAttempts, setFailedAttempts] = useState(0)
+  const [lockUntil, setLockUntil] = useState(0)
 
   // Quick Sell state
   const [search, setSearch] = useState('')
@@ -102,18 +101,25 @@ export default function App() {
   }, [])
 
   useEffect(() => {
-    if (!unlocked) return
     loadAll()
     const unsub = subscribePosAll(loadAll)
     return () => unsub()
-  }, [unlocked, loadAll])
+  }, [loadAll])
+
+  // Auto-lock profit vault whenever switching away from Report tab
+  const switchTab = (nextTab) => {
+    if (nextTab !== 'report' && profitUnlocked) {
+      setProfitUnlocked(false)
+    }
+    setTab(nextTab)
+  }
 
   const showToast = (msg) => {
     setToast(msg)
     setTimeout(() => setToast(''), 2200)
   }
 
-  const handleUnlock = (e) => {
+  const handleUnlockProfit = (e) => {
     e.preventDefault()
     const now = Date.now()
     if (now < lockUntil) {
@@ -121,9 +127,10 @@ export default function App() {
       setPinError(`အကြိမ်များစွာ မှားနေပါသည်။ ${secs} စက္ကန့် စောင့်ပြီးမှ ပြန်ကြိုးစားပါ။`)
       return
     }
-    if (pinInput.trim() === POS_PIN) {
-      localStorage.setItem('dorm_pos_unlocked_v1', '1')
-      setUnlocked(true)
+    if (pinInput.trim() === PROFIT_PIN) {
+      setProfitUnlocked(true)
+      setPinModalOpen(false)
+      setPinInput('')
       setPinError('')
       setFailedAttempts(0)
     } else {
@@ -135,15 +142,9 @@ export default function App() {
         setFailedAttempts(0)
         setPinError('၅ ကြိမ်မှားသွားပါပြီ။ ၆၀ စက္ကန့် ခဏပိတ်ထားပါသည်။')
       } else {
-        setPinError(`လျှို့ဝှက်နံပါတ် မှားနေပါသည် (${5 - nextFails} ကြိမ်ကျန်)။`)
+        setPinError(`Passcode မှားနေပါသည် (${5 - nextFails} ကြိမ်ကျန်)။`)
       }
     }
-  }
-
-  const handleLock = () => {
-    localStorage.removeItem('dorm_pos_unlocked_v1')
-    setUnlocked(false)
-    setPinInput('')
   }
 
   // Today summary
@@ -152,7 +153,6 @@ export default function App() {
     return {
       count: todaySales.length,
       revenue: todaySales.reduce((a, b) => a + Number(b.totalRevenue || 0), 0),
-      profit: todaySales.reduce((a, b) => a + Number(b.totalProfit || 0), 0),
     }
   }, [sales, todayKey])
 
@@ -231,7 +231,7 @@ export default function App() {
       setSaleNote('')
       setPaymentMethod('လက်ငင်း')
       setBillModalOpen(false)
-      showToast(`✓ အရောင်းမှတ်ပြီး (${formatMMK(billRevenue)} | အမြတ် +${formatMMK(billProfit)})`)
+      showToast(`✓ အရောင်းမှတ်ပြီး (${formatMMK(billRevenue)})`)
     } finally {
       setSaving(false)
     }
@@ -353,11 +353,8 @@ export default function App() {
     }
   }, [sales, reportScope, reportDate, reportMonth])
 
-  const totalInventoryCapital = useMemo(() => {
-    return items.reduce(
-      (sum, it) => sum + Number(it.costPrice || 0) * Number(it.stock || 0),
-      0
-    )
+  const totalStockUnits = useMemo(() => {
+    return items.reduce((sum, it) => sum + Number(it.stock || 0), 0)
   }, [items])
 
   const handleSaveShopName = async (e) => {
@@ -365,51 +362,6 @@ export default function App() {
     const next = await updateShopName(shopNameInput)
     setShop(next)
     setEditingShopName(false)
-  }
-
-  // Private 2-Person Passcode Screen
-  if (!unlocked) {
-    return (
-      <div className="min-h-screen flex items-center justify-center p-4 bg-[#0A0D0B] text-zinc-100">
-        <div className="w-full max-w-sm bg-[#131815] rounded-3xl p-6 border border-white/10 shadow-2xl">
-          <div className="w-12 h-12 rounded-2xl bg-lime-400/15 border border-lime-400/30 text-lime-400 flex items-center justify-center mx-auto mb-3">
-            <ShieldCheck className="w-6 h-6" />
-          </div>
-          <h1 className="text-center font-extrabold text-lg text-white">
-            ဆိုင်ပိုင်ရှင် သီးသန့် (Private)
-          </h1>
-          <p className="text-center text-xs text-zinc-400 mt-1">
-            ၂ ယောက်သာ အသုံးပြုရန် — လျှို့ဝှက် Passcode ရိုက်ထည့်ပါ
-          </p>
-
-          <form onSubmit={handleUnlock} className="mt-5 space-y-3">
-            <input
-              type="password"
-              inputMode="numeric"
-              value={pinInput}
-              onChange={(e) => {
-                setPinInput(e.target.value)
-                setPinError('')
-              }}
-              placeholder="••••••••"
-              className="w-full text-center tracking-widest text-lg font-bold px-4 py-3 rounded-2xl bg-[#0A0D0B] border border-white/15 focus:border-lime-400 text-white outline-none"
-              autoFocus
-            />
-            {pinError && (
-              <p className="text-xs text-rose-400 text-center font-semibold">
-                {pinError}
-              </p>
-            )}
-            <button
-              type="submit"
-              className="w-full py-3 rounded-2xl bg-lime-400 hover:bg-lime-300 text-black font-extrabold text-sm cursor-pointer transition"
-            >
-              ဝင်ရောက်မယ်
-            </button>
-          </form>
-        </div>
-      </div>
-    )
   }
 
   return (
@@ -420,7 +372,7 @@ export default function App() {
         </div>
       )}
 
-      {/* Header */}
+      {/* Header (NO Profit shown here!) */}
       <header className="sticky top-0 z-30 bg-[#0A0D0B]/90 backdrop-blur-xl border-b border-white/10">
         <div className="max-w-3xl mx-auto px-4 py-3.5 flex items-center justify-between gap-2">
           <div className="flex items-center gap-2.5 min-w-0">
@@ -461,68 +413,30 @@ export default function App() {
               <div className="flex items-center gap-1.5 text-[11px] text-zinc-400">
                 <Cloud className="w-3 h-3 text-lime-400" />
                 <span>
-                  {isSupabaseConfigured
-                    ? '2-Device Live Sync'
-                    : 'Local Mode'}
+                  {isSupabaseConfigured ? 'Cloud Sync' : 'အရောင်းစာရင်း'}
                 </span>
               </div>
             </div>
           </div>
 
-          <div className="flex items-center gap-2 shrink-0">
-            <button
-              onClick={() => setTab('report')}
-              className="px-3 py-1.5 rounded-2xl bg-lime-400/10 border border-lime-400/35 text-right cursor-pointer hover:bg-lime-400/20 transition"
-            >
-              <div className="text-[10px] font-bold text-lime-300">
-                ဒီနေ့ အမြတ်
-              </div>
-              <div className="text-xs sm:text-sm font-extrabold text-lime-400">
-                +{formatMMK(todaySummary.profit)}
-              </div>
-            </button>
-            <button
-              onClick={handleLock}
-              title="လော့ခ်ချမယ်"
-              className="p-2 rounded-xl bg-white/5 hover:bg-rose-500/20 text-zinc-400 hover:text-rose-300 transition cursor-pointer"
-            >
-              <LogOut className="w-4 h-4" />
-            </button>
-          </div>
+          <button
+            onClick={() => switchTab('report')}
+            className="px-3 py-1.5 rounded-2xl bg-[#131815] border border-white/15 text-right cursor-pointer hover:border-lime-400/40 transition shrink-0"
+          >
+            <div className="text-[10px] font-bold text-zinc-400">
+              ဒီနေ့ ရောင်းရငွေ
+            </div>
+            <div className="text-xs sm:text-sm font-extrabold text-lime-400">
+              {formatMMK(todaySummary.revenue)}
+            </div>
+          </button>
         </div>
       </header>
 
       <main className="max-w-3xl mx-auto px-4 pt-4">
-        {/* ================= TAB 1: QUICK SELL ================= */}
+        {/* ================= TAB 1: QUICK SELL (ZERO PROFIT VISIBLE!) ================= */}
         {tab === 'sell' && (
           <div className="space-y-3.5">
-            <div className="grid grid-cols-3 gap-2.5">
-              <div className="bg-[#131815] rounded-2xl p-3 border border-white/10">
-                <div className="text-[10px] font-bold text-zinc-400">
-                  ဒီနေ့ ရောင်းရငွေ
-                </div>
-                <div className="text-sm sm:text-base font-extrabold text-white mt-0.5">
-                  {formatMMK(todaySummary.revenue)}
-                </div>
-              </div>
-              <div className="bg-[#131D15] rounded-2xl p-3 border border-lime-400/35">
-                <div className="text-[10px] font-bold text-lime-300">
-                  ဒီနေ့ အသားတင်အမြတ်
-                </div>
-                <div className="text-sm sm:text-base font-extrabold text-lime-400 mt-0.5">
-                  +{formatMMK(todaySummary.profit)}
-                </div>
-              </div>
-              <div className="bg-[#131815] rounded-2xl p-3 border border-white/10">
-                <div className="text-[10px] font-bold text-zinc-400">
-                  ရောင်းရအကြိမ်
-                </div>
-                <div className="text-sm sm:text-base font-extrabold text-white mt-0.5">
-                  {todaySummary.count} ကြိမ်
-                </div>
-              </div>
-            </div>
-
             <div className="relative">
               <Search className="w-4 h-4 text-zinc-500 absolute left-3.5 top-1/2 -translate-y-1/2" />
               <input
@@ -562,8 +476,7 @@ export default function App() {
                 </h2>
                 <p className="text-xs text-zinc-400 max-w-xs mx-auto leading-relaxed">
                   ကိုယ်ရောင်းမယ့် ပစ္စည်းလေးတွေရဲ့ အရင်းဈေး၊ ရောင်းဈေးနဲ့
-                  လက်ကျန်အရေအတွက်ကို အရင်ထည့်လိုက်ပါ။ ၂ ယောက်လုံးရဲ့ ဖုန်းမှာ
-                  အလိုအလျောက် တူညီသွားပါမယ်။
+                  လက်ကျန်အရေအတွက်ကို အရင်ထည့်လိုက်ပါ။
                 </p>
                 <button
                   onClick={openAddItem}
@@ -581,7 +494,6 @@ export default function App() {
               <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
                 {filteredItems.map((item) => {
                   const qty = bill[item.id] || 0
-                  const unitProfit = item.sellPrice - item.costPrice
                   const lowStock = item.stock > 0 && item.stock <= 3
                   const outOfStock = item.stock <= 0
 
@@ -612,12 +524,9 @@ export default function App() {
                             {outOfStock ? 'ကုန်ပြီ' : `ကျန် ${item.stock}`}
                           </span>
                         </div>
-                        <h3 className="font-bold text-sm text-white mt-2 leading-snug line-clamp-2">
+                        <h3 className="font-bold text-sm text-white mt-2.5 leading-snug line-clamp-2">
                           {item.name}
                         </h3>
-                        <div className="text-[11px] text-lime-300 font-semibold mt-0.5">
-                          မြတ် +{formatMMK(unitProfit)}
-                        </div>
                       </div>
 
                       <div className="mt-3 pt-2 border-t border-white/10 flex items-center justify-between gap-1">
@@ -660,18 +569,18 @@ export default function App() {
           </div>
         )}
 
-        {/* ================= TAB 2: INVENTORY / STOCK ================= */}
+        {/* ================= TAB 2: INVENTORY / STOCK (NO PROFIT EXPOSED ON LIST) ================= */}
         {tab === 'stock' && (
           <div className="space-y-3.5">
             <div className="bg-[#131815] rounded-2xl p-4 border border-lime-400/25 flex flex-wrap items-center justify-between gap-3">
               <div>
                 <div className="text-xs text-zinc-400 font-semibold">
-                  လက်ကျန်ပစ္စည်း အရင်းတန်ဖိုး စုစုပေါင်း
+                  ဆိုင်ရှိ ပစ္စည်းစာရင်း စုစုပေါင်း
                 </div>
                 <div className="text-lg font-extrabold text-white">
-                  {formatMMK(totalInventoryCapital)}{' '}
+                  {items.length} မျိုး{' '}
                   <span className="text-xs font-semibold text-lime-300">
-                    ({items.length} မျိုး)
+                    (လက်ကျန် {totalStockUnits} ခု)
                   </span>
                 </div>
               </div>
@@ -691,7 +600,6 @@ export default function App() {
             ) : (
               <div className="space-y-2.5">
                 {items.map((item) => {
-                  const unitProfit = item.sellPrice - item.costPrice
                   const low = item.stock <= 3
                   return (
                     <div
@@ -714,14 +622,8 @@ export default function App() {
                               </span>
                             )}
                           </div>
-                          <div className="text-[11px] text-zinc-400 mt-0.5 flex flex-wrap gap-x-2.5">
-                            <span>အရင်း: {formatMMK(item.costPrice)}</span>
-                            <span className="font-bold text-white">
-                              ရောင်း: {formatMMK(item.sellPrice)}
-                            </span>
-                            <span className="font-bold text-lime-400">
-                              မြတ်: +{formatMMK(unitProfit)}
-                            </span>
+                          <div className="text-xs text-lime-400 font-extrabold mt-0.5">
+                            ရောင်းဈေး: {formatMMK(item.sellPrice)}
                           </div>
                           <div className="flex items-center gap-1.5 mt-2">
                             <span className="text-xs font-extrabold px-2 py-0.5 rounded-lg bg-white/5 border border-white/10 text-zinc-200">
@@ -767,9 +669,10 @@ export default function App() {
           </div>
         )}
 
-        {/* ================= TAB 3: ACCOUNTING REPORT ================= */}
+        {/* ================= TAB 3: ACCOUNTING REPORT + PASSCODE PROFIT VAULT ================= */}
         {tab === 'report' && (
           <div className="space-y-4">
+            {/* Scope & Date Filter */}
             <div className="bg-[#131815] rounded-2xl p-3.5 border border-white/10 space-y-3">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="flex gap-1.5">
@@ -792,19 +695,21 @@ export default function App() {
                   ))}
                 </div>
 
-                <button
-                  onClick={() =>
-                    exportSalesCSV(
-                      reportData.scopedSales,
-                      `dorm-shop-${reportScope}-${reportDate}.csv`
-                    )
-                  }
-                  disabled={reportData.scopedSales.length === 0}
-                  className="px-3 py-1.5 rounded-xl bg-lime-400/15 border border-lime-400/35 hover:bg-lime-400/25 disabled:opacity-35 text-lime-300 text-xs font-bold flex items-center gap-1.5 cursor-pointer"
-                >
-                  <Download className="w-3.5 h-3.5" />
-                  <span>Excel (CSV) ထုတ်မယ်</span>
-                </button>
+                {profitUnlocked && (
+                  <button
+                    onClick={() =>
+                      exportSalesCSV(
+                        reportData.scopedSales,
+                        `dorm-shop-${reportScope}-${reportDate}.csv`
+                      )
+                    }
+                    disabled={reportData.scopedSales.length === 0}
+                    className="px-3 py-1.5 rounded-xl bg-lime-400/15 border border-lime-400/35 hover:bg-lime-400/25 disabled:opacity-35 text-lime-300 text-xs font-bold flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    <span>Excel (CSV) ထုတ်မယ်</span>
+                  </button>
+                )}
               </div>
 
               {reportScope === 'daily' && (
@@ -836,6 +741,7 @@ export default function App() {
               )}
             </div>
 
+            {/* Public Sales Cards (Revenue + Unpaid Credit only) */}
             <div className="grid grid-cols-2 gap-3">
               <div className="bg-[#131815] rounded-2xl p-4 border border-white/10">
                 <div className="text-[11px] font-bold text-zinc-400">
@@ -849,40 +755,85 @@ export default function App() {
                 </div>
               </div>
 
-              <div className="bg-[#131D15] rounded-2xl p-4 border border-lime-400/40">
-                <div className="text-[11px] font-bold text-lime-300 flex items-center gap-1">
-                  <Sparkles className="w-3.5 h-3.5" /> အသားတင် အမြတ်ငွေ
-                </div>
-                <div className="text-xl font-extrabold text-lime-400 mt-1">
-                  +{formatMMK(reportData.profit)}
-                </div>
-                <div className="text-[11px] text-lime-300/70 mt-0.5">
-                  အရင်းနုတ်ပြီး အမြတ်စစ်စစ်
-                </div>
-              </div>
-
-              <div className="bg-[#131815] rounded-2xl p-4 border border-white/10">
-                <div className="text-[11px] font-bold text-zinc-400">
-                  စုစုပေါင်း အရင်းငွေ
-                </div>
-                <div className="text-lg font-extrabold text-zinc-200 mt-1">
-                  {formatMMK(reportData.cost)}
-                </div>
-              </div>
-
               <div className="bg-amber-400/10 rounded-2xl p-4 border border-amber-400/30">
                 <div className="text-[11px] font-bold text-amber-300 flex items-center gap-1">
-                  <Wallet className="w-3.5 h-3.5" /> အကြွေးကျန် (မရှင်းရသေး)
+                  <Wallet className="w-3.5 h-3.5" /> အကြွေးကျန်
                 </div>
-                <div className="text-lg font-extrabold text-amber-300 mt-1">
+                <div className="text-xl font-extrabold text-amber-300 mt-1">
                   {formatMMK(reportData.unpaidCredit)}
+                </div>
+                <div className="text-[11px] text-amber-200/70 mt-0.5">
+                  မရှင်းရသေးသော စာရင်း
                 </div>
               </div>
             </div>
 
+            {/* PASSCODE-LOCKED PROFIT VAULT */}
+            {!profitUnlocked ? (
+              <div className="bg-[#131815] rounded-2xl p-4 border border-lime-400/30 flex items-center justify-between gap-3">
+                <div className="flex items-center gap-3 min-w-0">
+                  <div className="w-10 h-10 rounded-xl bg-lime-400/15 border border-lime-400/30 text-lime-400 flex items-center justify-center shrink-0">
+                    <Lock className="w-5 h-5" />
+                  </div>
+                  <div className="min-w-0">
+                    <div className="font-extrabold text-sm text-white">
+                      အမြတ်နှင့် အရင်းစာရင်း (လျှို့ဝှက်)
+                    </div>
+                    <div className="text-[11px] text-zinc-400">
+                      Passcode ဖြင့် ဖွင့်ကြည့်မှသာ အမြတ်ငွေကို မြင်ရပါမည်
+                    </div>
+                  </div>
+                </div>
+                <button
+                  onClick={() => {
+                    setPinInput('')
+                    setPinError('')
+                    setPinModalOpen(true)
+                  }}
+                  className="px-3.5 py-2.5 rounded-xl bg-lime-400 hover:bg-lime-300 text-black text-xs font-extrabold shrink-0 cursor-pointer"
+                >
+                  ဖွင့်ကြည့်မယ်
+                </button>
+              </div>
+            ) : (
+              <div className="bg-[#131D15] rounded-2xl p-4 border border-lime-400/50 space-y-3 shadow-[0_0_24px_rgba(163,230,53,0.1)]">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="text-xs font-extrabold text-lime-300 flex items-center gap-1.5">
+                    <Unlock className="w-4 h-4" /> အမြတ်စာရင်း ဖွင့်ထားသည်
+                  </div>
+                  <button
+                    onClick={() => setProfitUnlocked(false)}
+                    className="px-3 py-1 rounded-lg bg-white/10 hover:bg-white/15 text-zinc-200 text-[11px] font-bold flex items-center gap-1 cursor-pointer"
+                  >
+                    <Lock className="w-3 h-3" /> ပြန်ဖုံးမယ်
+                  </button>
+                </div>
+
+                <div className="grid grid-cols-2 gap-3">
+                  <div className="bg-[#0A0D0B] rounded-xl p-3.5 border border-lime-400/30">
+                    <div className="text-[11px] font-bold text-lime-300 flex items-center gap-1">
+                      <Sparkles className="w-3.5 h-3.5" /> အသားတင် အမြတ်ငွေ
+                    </div>
+                    <div className="text-xl font-extrabold text-lime-400 mt-1">
+                      +{formatMMK(reportData.profit)}
+                    </div>
+                  </div>
+                  <div className="bg-[#0A0D0B] rounded-xl p-3.5 border border-white/10">
+                    <div className="text-[11px] font-bold text-zinc-400">
+                      စုစုပေါင်း အရင်းငွေ
+                    </div>
+                    <div className="text-xl font-extrabold text-zinc-200 mt-1">
+                      {formatMMK(reportData.cost)}
+                    </div>
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {/* Item-by-Item Breakdown */}
             <div className="bg-[#131815] rounded-2xl p-4 border border-white/10 space-y-2.5">
               <h3 className="font-extrabold text-sm text-white">
-                ပစ္စည်းတစ်မျိုးချင်းစီ ရောင်းရမှုနှင့် အမြတ်
+                ပစ္စည်းတစ်မျိုးချင်းစီ ရောင်းရမှု
               </h3>
               {reportData.itemsBreakdown.length === 0 ? (
                 <p className="text-xs text-zinc-500 text-center py-6">
@@ -907,9 +858,11 @@ export default function App() {
                         <div className="font-extrabold text-white">
                           {formatMMK(it.revenue)}
                         </div>
-                        <div className="text-[11px] font-bold text-lime-400">
-                          မြတ် +{formatMMK(it.profit)}
-                        </div>
+                        {profitUnlocked && (
+                          <div className="text-[11px] font-bold text-lime-400">
+                            မြတ် +{formatMMK(it.profit)}
+                          </div>
+                        )}
                       </div>
                     </div>
                   ))}
@@ -917,6 +870,7 @@ export default function App() {
               )}
             </div>
 
+            {/* Detailed Sales History Log */}
             <div className="bg-[#131815] rounded-2xl p-4 border border-white/10 space-y-3">
               <h3 className="font-extrabold text-sm text-white">
                 အရောင်းမှတ်တမ်း အသေးစိတ် ({reportData.scopedSales.length})
@@ -970,10 +924,12 @@ export default function App() {
 
                       <div className="flex items-center justify-between pt-1">
                         <div className="text-xs font-extrabold text-white">
-                          ရောင်း: {formatMMK(s.totalRevenue)}{' '}
-                          <span className="text-lime-400 ml-2">
-                            (မြတ် +{formatMMK(s.totalProfit)})
-                          </span>
+                          ရောင်း: {formatMMK(s.totalRevenue)}
+                          {profitUnlocked && (
+                            <span className="text-lime-400 ml-2">
+                              (မြတ် +{formatMMK(s.totalProfit)})
+                            </span>
+                          )}
                         </div>
                         {!s.isPaid && (
                           <button
@@ -993,7 +949,7 @@ export default function App() {
         )}
       </main>
 
-      {/* Floating Bill Bar */}
+      {/* Floating Bill Bar (NO Profit shown here!) */}
       {tab === 'sell' && billQty > 0 && (
         <div className="fixed bottom-20 left-0 right-0 z-30 px-4">
           <div className="max-w-3xl mx-auto">
@@ -1007,7 +963,7 @@ export default function App() {
                 </span>
                 <div className="text-left">
                   <div className="text-[11px] text-black/75 font-bold">
-                    အမြတ် +{formatMMK(billProfit)}
+                    စုစုပေါင်း ကျသင့်ငွေ
                   </div>
                   <div className="font-extrabold text-sm">
                     {formatMMK(billRevenue)}
@@ -1035,7 +991,7 @@ export default function App() {
             return (
               <button
                 key={t.id}
-                onClick={() => setTab(t.id)}
+                onClick={() => switchTab(t.id)}
                 className={`py-2 rounded-2xl flex flex-col items-center justify-center gap-0.5 text-[11px] font-extrabold transition cursor-pointer ${
                   active
                     ? 'bg-lime-400 text-black shadow-[0_0_16px_rgba(163,230,53,0.3)]'
@@ -1050,7 +1006,61 @@ export default function App() {
         </div>
       </nav>
 
-      {/* Confirm Sale Modal */}
+      {/* Passcode Modal for Unlocking Profit Vault */}
+      {pinModalOpen && (
+        <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4">
+          <form
+            onSubmit={handleUnlockProfit}
+            className="bg-[#131815] border border-lime-400/35 w-full max-w-xs rounded-3xl p-6 space-y-4 shadow-2xl"
+          >
+            <div className="w-12 h-12 rounded-2xl bg-lime-400/15 border border-lime-400/30 text-lime-400 flex items-center justify-center mx-auto">
+              <Lock className="w-6 h-6" />
+            </div>
+            <div className="text-center">
+              <h3 className="font-extrabold text-base text-white">
+                အမြတ်စာရင်း ဖွင့်ရန်
+              </h3>
+              <p className="text-xs text-zinc-400 mt-1">
+                လျှို့ဝှက် Passcode ရိုက်ထည့်ပါ
+              </p>
+            </div>
+            <input
+              type="password"
+              inputMode="numeric"
+              value={pinInput}
+              onChange={(e) => {
+                setPinInput(e.target.value)
+                setPinError('')
+              }}
+              placeholder="••••"
+              className="w-full text-center tracking-widest text-xl font-extrabold px-4 py-3 rounded-2xl bg-[#0A0D0B] border border-white/15 focus:border-lime-400 text-white outline-none"
+              autoFocus
+            />
+            {pinError && (
+              <p className="text-xs text-rose-400 text-center font-semibold">
+                {pinError}
+              </p>
+            )}
+            <div className="flex gap-2">
+              <button
+                type="button"
+                onClick={() => setPinModalOpen(false)}
+                className="flex-1 py-2.5 rounded-xl bg-white/10 text-zinc-300 font-bold text-sm cursor-pointer"
+              >
+                ပိတ်မယ်
+              </button>
+              <button
+                type="submit"
+                className="flex-1 py-2.5 rounded-xl bg-lime-400 hover:bg-lime-300 text-black font-extrabold text-sm cursor-pointer"
+              >
+                ဖွင့်မယ်
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* Confirm Sale Modal (NO Profit shown!) */}
       {billModalOpen && (
         <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-end sm:items-center justify-center p-0 sm:p-4">
           <form
@@ -1085,12 +1095,8 @@ export default function App() {
                 </div>
               ))}
               <div className="border-t border-white/10 pt-2 mt-2 flex justify-between font-extrabold text-sm">
-                <span>စုစုပေါင်း ရောင်းရငွေ</span>
+                <span>စုစုပေါင်း ကျသင့်ငွေ</span>
                 <span className="text-lime-400">{formatMMK(billRevenue)}</span>
-              </div>
-              <div className="flex justify-between text-xs font-bold text-lime-300">
-                <span>ဒီအရောင်းမှ အမြတ်ငွေ</span>
-                <span>+{formatMMK(billProfit)}</span>
               </div>
             </div>
 
@@ -1202,12 +1208,6 @@ export default function App() {
                 />
               </div>
             </div>
-
-            {itemForm.sellPrice && itemForm.costPrice && (
-              <div className="text-xs font-bold text-lime-300 bg-lime-400/10 border border-lime-400/25 px-3 py-2 rounded-xl">
-                ၁ ခုရောင်းရင် အမြတ်: +{formatMMK(Number(itemForm.sellPrice) - Number(itemForm.costPrice))}
-              </div>
-            )}
 
             <div className="grid grid-cols-2 gap-3">
               <div>
