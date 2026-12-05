@@ -24,8 +24,8 @@ import {
   DEFAULT_SHOP,
   ITEM_CATEGORIES,
   QUICK_EMOJIS,
-  adjustItemStock,
-  deleteSaleAndRestoreStock,
+  adjustItemStockInstant,
+  deleteSaleAndRestoreStockInstant,
   exportFullBackupJSON,
   exportSalesCSV,
   fetchItems,
@@ -36,17 +36,17 @@ import {
   getLocalItemsInstant,
   getLocalSalesInstant,
   getLocalShopInstant,
-  markSalePaid,
+  markSalePaidInstant,
   normalizeDigits,
-  recordSale,
-  removeItem,
+  recordSaleInstant,
+  removeItemInstant,
   restoreFullBackupJSON,
   subscribePosAll,
   toLocalDateKey,
   toLocalMonthKey,
   toSafeInt,
-  updateShopName,
-  upsertItem,
+  updateShopNameInstant,
+  upsertItemInstant,
 } from './lib/accountingStore'
 import { isSupabaseConfigured } from './lib/supabase'
 
@@ -62,7 +62,6 @@ export default function App() {
   )
   const [editingShopName, setEditingShopName] = useState(false)
   const [shopNameInput, setShopNameInput] = useState(() => getLocalShopInstant().name)
-  const [saving, setSaving] = useState(false)
 
   // Profit Vault Passcode State (ALWAYS locked by default; auto-locks when leaving Report tab!)
   const [profitUnlocked, setProfitUnlocked] = useState(false)
@@ -219,44 +218,34 @@ export default function App() {
     })
   }
 
-  const handleCompleteSale = async (e) => {
+  const handleCompleteSale = (e) => {
     e.preventDefault()
-    if (!billEntries.length || saving) return
-    setSaving(true)
-    try {
-      const newSale = {
-        id: `sale_${Date.now()}`,
-        createdAt: new Date().toISOString(),
-        paymentMethod,
-        isPaid: paymentMethod !== 'အကြွေး',
-        note: saleNote.trim(),
-        items: billEntries.map((i) => ({
-          id: i.id,
-          name: i.name,
-          qty: i.qty,
-          costPrice: i.costPrice,
-          sellPrice: i.sellPrice,
-        })),
-        totalRevenue: billRevenue,
-        totalCost: billCost,
-        totalProfit: billProfit,
-      }
-      const res = await recordSale(newSale, items)
-      await loadAll()
-      setBill({})
-      setSaleNote('')
-      setPaymentMethod('လက်ငင်း')
-      setBillModalOpen(false)
-      showToast(
-        res?.cloudSynced === false
-          ? `✓ စက်ထဲသိမ်းပြီး (${formatMMK(billRevenue)})`
-          : `✓ အရောင်းမှတ်ပြီး (${formatMMK(billRevenue)})`
-      )
-    } catch {
-      showToast('✗ အရောင်းသိမ်းရာတွင် အမှားဖြစ်သွားပါသည်။ ထပ်စမ်းကြည့်ပါ။')
-    } finally {
-      setSaving(false)
+    if (!billEntries.length) return
+    const newSale = {
+      id: `sale_${Date.now()}`,
+      createdAt: new Date().toISOString(),
+      paymentMethod,
+      isPaid: paymentMethod !== 'အကြွေး',
+      note: saleNote.trim(),
+      items: billEntries.map((i) => ({
+        id: i.id,
+        name: i.name,
+        qty: i.qty,
+        costPrice: i.costPrice,
+        sellPrice: i.sellPrice,
+      })),
+      totalRevenue: billRevenue,
+      totalCost: billCost,
+      totalProfit: billProfit,
     }
+    const { nextSales, nextItems } = recordSaleInstant(newSale, items)
+    setSales(nextSales)
+    setItems(nextItems)
+    setBill({})
+    setSaleNote('')
+    setPaymentMethod('လက်ငင်း')
+    setBillModalOpen(false)
+    showToast(`✓ အရောင်းမှတ်ပြီး (${formatMMK(billRevenue)})`)
   }
 
   const openAddItem = () => {
@@ -287,9 +276,8 @@ export default function App() {
     setItemModalOpen(true)
   }
 
-  const handleSaveItem = async (e) => {
+  const handleSaveItem = (e) => {
     e.preventDefault()
-    if (saving) return
     setItemFormError('')
 
     const cleanName = itemForm.name.trim()
@@ -314,58 +302,51 @@ export default function App() {
       return
     }
 
-    setSaving(true)
-    try {
-      const res = await upsertItem({
-        id: editingItem?.id,
-        name: cleanName,
-        category: itemForm.category || 'မုန့်မျိုးစုံ',
-        costPrice: toSafeInt(cleanCost || 0),
-        sellPrice: toSafeInt(cleanSell),
-        stock: toSafeInt(cleanStock || 0),
-        emoji: itemForm.emoji || '🍪',
-      })
-      await loadAll()
-      setItemModalOpen(false)
-      if (res?.cloudSynced === false && res?.reason && res.reason !== 'local-only') {
-        showToast('✓ စက်ထဲသိမ်းပြီး (အင်တာနက်ရရင် Cloud ပေါ် အလိုအလျောက် တက်ပါမယ်)')
-      } else {
-        showToast(
-          editingItem
-            ? '✓ ပစ္စည်းအချက်အလက် ပြင်ဆင်ပြီးပါပြီ'
-            : '✓ ပစ္စည်းအသစ် ထည့်ပြီးပါပြီ'
-        )
-      }
-    } catch {
-      setItemFormError('သိမ်းဆည်းရာတွင် အမှားဖြစ်သွားပါသည်။ ထပ်စမ်းကြည့်ပါ။')
-    } finally {
-      setSaving(false)
-    }
+    const nextItems = upsertItemInstant({
+      id: editingItem?.id,
+      name: cleanName,
+      category: itemForm.category || 'မုန့်မျိုးစုံ',
+      costPrice: toSafeInt(cleanCost || 0),
+      sellPrice: toSafeInt(cleanSell),
+      stock: toSafeInt(cleanStock || 0),
+      emoji: itemForm.emoji || '🍪',
+    })
+    setItems(nextItems)
+    setItemModalOpen(false)
+    showToast(
+      editingItem
+        ? '✓ ပစ္စည်းအချက်အလက် ပြင်ဆင်ပြီးပါပြီ'
+        : '✓ ပစ္စည်းအသစ် ထည့်ပြီးပါပြီ'
+    )
   }
 
-  const handleQuickRestock = async (item, delta) => {
-    await adjustItemStock(item.id, Number(item.stock || 0) + delta)
-    await loadAll()
+  const handleQuickRestock = (item, delta) => {
+    const nextItems = adjustItemStockInstant(
+      item.id,
+      Number(item.stock || 0) + delta
+    )
+    setItems(nextItems)
     showToast(`+${delta} ခု လက်ကျန်တိုးပြီး`)
   }
 
-  const handleDeleteItem = async (id) => {
+  const handleDeleteItem = (id) => {
     if (!window.confirm('ဒီပစ္စည်းကို ဖျက်မှာ သေချာပါသလား?')) return
-    await removeItem(id)
-    await loadAll()
+    const nextItems = removeItemInstant(id)
+    setItems(nextItems)
   }
 
-  const handleDeleteSale = async (sale) => {
+  const handleDeleteSale = (sale) => {
     if (!window.confirm('ဒီအရောင်းမှတ်တမ်းကို ဖျက်ပြီး လက်ကျန်ပြန်ပေါင်းမလား?'))
       return
-    await deleteSaleAndRestoreStock(sale, items)
-    await loadAll()
+    const { nextSales, nextItems } = deleteSaleAndRestoreStockInstant(sale, items)
+    setSales(nextSales)
+    setItems(nextItems)
     showToast('✓ မှတ်တမ်းဖျက်ပြီး လက်ကျန်ပြန်ပေါင်းပြီးပါပြီ')
   }
 
-  const handleMarkPaid = async (saleId) => {
-    await markSalePaid(saleId)
-    await loadAll()
+  const handleMarkPaid = (saleId) => {
+    const nextSales = markSalePaidInstant(saleId)
+    setSales(nextSales)
     showToast('✓ အကြွေးရှင်းပြီး မှတ်သားပြီးပါပြီ')
   }
 
@@ -416,9 +397,9 @@ export default function App() {
     return items.reduce((sum, it) => sum + Number(it.stock || 0), 0)
   }, [items])
 
-  const handleSaveShopName = async (e) => {
+  const handleSaveShopName = (e) => {
     e.preventDefault()
-    const next = await updateShopName(shopNameInput)
+    const next = updateShopNameInstant(shopNameInput)
     setShop(next)
     setEditingShopName(false)
   }
@@ -1247,10 +1228,9 @@ export default function App() {
 
             <button
               type="submit"
-              disabled={saving}
-              className="w-full py-3.5 rounded-2xl bg-lime-400 hover:bg-lime-300 disabled:opacity-50 text-black font-extrabold text-sm shadow-[0_6px_20px_rgba(163,230,53,0.3)] cursor-pointer"
+              className="w-full py-3.5 rounded-2xl bg-lime-400 hover:bg-lime-300 text-black font-extrabold text-sm shadow-[0_6px_20px_rgba(163,230,53,0.3)] cursor-pointer"
             >
-              {saving ? 'သိမ်းနေပါသည်...' : `✓ အရောင်းသိမ်းမယ် (${formatMMK(billRevenue)})`}
+              ✓ အရောင်းသိမ်းမယ် ({formatMMK(billRevenue)})
             </button>
           </form>
         </div>
@@ -1393,10 +1373,9 @@ export default function App() {
               </button>
               <button
                 type="submit"
-                disabled={saving}
-                className="flex-1 py-2.5 rounded-xl bg-lime-400 hover:bg-lime-300 disabled:opacity-50 text-black font-extrabold text-sm cursor-pointer"
+                className="flex-1 py-2.5 rounded-xl bg-lime-400 hover:bg-lime-300 text-black font-extrabold text-sm cursor-pointer"
               >
-                {saving ? 'သိမ်းနေ...' : 'သိမ်းမယ်'}
+                သိမ်းမယ်
               </button>
             </div>
           </form>
