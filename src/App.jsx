@@ -19,6 +19,10 @@ import {
   Unlock,
   Cloud,
   Upload,
+  ArrowLeftRight,
+  Star,
+  ArrowDownLeft,
+  ArrowUpRight,
 } from 'lucide-react'
 import {
   DEFAULT_SHOP,
@@ -31,11 +35,13 @@ import {
   fetchItems,
   fetchSales,
   fetchShop,
+  fetchStockLogs,
   formatMMK,
   formatTime,
   getLocalItemsInstant,
   getLocalSalesInstant,
   getLocalShopInstant,
+  getLocalStockLogsInstant,
   markSalePaidInstant,
   normalizeDigits,
   recordSaleInstant,
@@ -53,9 +59,10 @@ import { isSupabaseConfigured } from './lib/supabase'
 const PROFIT_PIN = import.meta.env.VITE_POS_PIN || '9856'
 
 export default function App() {
-  const [tab, setTab] = useState('sell') // sell | stock | report
+  const [tab, setTab] = useState('sell') // sell | stock | ledger | report
   const [items, setItems] = useState(() => getLocalItemsInstant())
   const [sales, setSales] = useState(() => getLocalSalesInstant())
+  const [stockLogs, setStockLogs] = useState(() => getLocalStockLogsInstant())
   const [shop, setShop] = useState(() => getLocalShopInstant())
   const [initialLoading, setInitialLoading] = useState(
     () => isSupabaseConfigured && getLocalItemsInstant().length === 0
@@ -93,6 +100,18 @@ export default function App() {
     emoji: '🍪',
   })
 
+  // Custom Restock Modal state
+  const [restockTarget, setRestockTarget] = useState(null)
+  const [restockQty, setRestockQty] = useState('4')
+  const [restockNote, setRestockNote] = useState('')
+
+  // Ledger (Stock In/Out & Top Sellers) state
+  const [topPeriod, setTopPeriod] = useState('week') // week | month | all
+  const [logFilter, setLogFilter] = useState('all') // all | in | out
+  const [logDateFilter, setLogDateFilter] = useState('all') // all | today | custom
+  const [logCustomDate, setLogCustomDate] = useState(() => toLocalDateKey())
+  const [logSearch, setLogSearch] = useState('')
+
   // Report state
   const todayKey = toLocalDateKey()
   const thisMonthKey = toLocalMonthKey()
@@ -102,14 +121,16 @@ export default function App() {
 
   const loadAll = useCallback(async () => {
     try {
-      const [s, it, sl] = await Promise.all([
+      const [s, it, sl, lg] = await Promise.all([
         fetchShop(),
         fetchItems(),
         fetchSales(),
+        fetchStockLogs(),
       ])
       setShop(s)
       setItems(it)
       setSales(sl)
+      setStockLogs(lg)
     } finally {
       setInitialLoading(false)
     }
@@ -238,9 +259,10 @@ export default function App() {
       totalCost: billCost,
       totalProfit: billProfit,
     }
-    const { nextSales, nextItems } = recordSaleInstant(newSale, items)
+    const { nextSales, nextItems, nextLogs } = recordSaleInstant(newSale, items)
     setSales(nextSales)
     setItems(nextItems)
+    setStockLogs(nextLogs)
     setBill({})
     setSaleNote('')
     setPaymentMethod('လက်ငင်း')
@@ -302,7 +324,7 @@ export default function App() {
       return
     }
 
-    const nextItems = upsertItemInstant({
+    const { nextList, nextLogs } = upsertItemInstant({
       id: editingItem?.id,
       name: cleanName,
       category: itemForm.category || 'မုန့်မျိုးစုံ',
@@ -311,7 +333,8 @@ export default function App() {
       stock: toSafeInt(cleanStock || 0),
       emoji: itemForm.emoji || '🍪',
     })
-    setItems(nextItems)
+    setItems(nextList)
+    setStockLogs(nextLogs)
     setItemModalOpen(false)
     showToast(
       editingItem
@@ -320,13 +343,32 @@ export default function App() {
     )
   }
 
-  const handleQuickRestock = (item, delta) => {
-    const nextItems = adjustItemStockInstant(
+  const handleQuickRestock = (item, delta, note = 'Stock ထပ်ဖြည့်') => {
+    const { nextList, nextLogs } = adjustItemStockInstant(
       item.id,
-      Number(item.stock || 0) + delta
+      Number(item.stock || 0) + delta,
+      note
     )
-    setItems(nextItems)
+    setItems(nextList)
+    setStockLogs(nextLogs)
     showToast(`+${delta} ခု လက်ကျန်တိုးပြီး`)
+  }
+
+  const handleCustomRestockSubmit = (e) => {
+    e.preventDefault()
+    if (!restockTarget) return
+    const qty = toSafeInt(restockQty)
+    if (qty <= 0) {
+      showToast('အရေအတွက် ၁ ခုနှင့်အထက် ထည့်ပေးပါ')
+      return
+    }
+    handleQuickRestock(
+      restockTarget,
+      qty,
+      restockNote.trim() || 'Stock ထပ်ဖြည့်'
+    )
+    setRestockTarget(null)
+    setRestockNote('')
   }
 
   const handleDeleteItem = (id) => {
@@ -338,9 +380,13 @@ export default function App() {
   const handleDeleteSale = (sale) => {
     if (!window.confirm('ဒီအရောင်းမှတ်တမ်းကို ဖျက်ပြီး လက်ကျန်ပြန်ပေါင်းမလား?'))
       return
-    const { nextSales, nextItems } = deleteSaleAndRestoreStockInstant(sale, items)
+    const { nextSales, nextItems, nextLogs } = deleteSaleAndRestoreStockInstant(
+      sale,
+      items
+    )
     setSales(nextSales)
     setItems(nextItems)
+    setStockLogs(nextLogs)
     showToast('✓ မှတ်တမ်းဖျက်ပြီး လက်ကျန်ပြန်ပေါင်းပြီးပါပြီ')
   }
 
@@ -393,9 +439,140 @@ export default function App() {
     }
   }, [sales, reportScope, reportDate, reportMonth])
 
-  const totalStockUnits = useMemo(() => {
-    return items.reduce((sum, it) => sum + Number(it.stock || 0), 0)
+  const inventoryStats = useMemo(() => {
+    let totalUnits = 0
+    let retailValue = 0
+    let costValue = 0
+    let outOfStock = 0
+    for (const it of items) {
+      const st = Number(it.stock || 0)
+      totalUnits += st
+      retailValue += st * Number(it.sellPrice || 0)
+      costValue += st * Number(it.costPrice || 0)
+      if (st <= 0) outOfStock += 1
+    }
+    return {
+      totalUnits,
+      retailValue,
+      costValue,
+      expectedProfit: retailValue - costValue,
+      outOfStock,
+    }
   }, [items])
+
+  const totalStockUnits = inventoryStats.totalUnits
+
+  // 3-Level Colored Star Ranking (this week / this month / all time)
+  const topSellers = useMemo(() => {
+    const nowMs = Date.now()
+    const sevenDaysMs = 7 * 24 * 60 * 60 * 1000
+    const scopedSales = sales.filter((s) => {
+      if (topPeriod === 'week') {
+        const t = new Date(s.createdAt).getTime()
+        return !Number.isNaN(t) && nowMs - t <= sevenDaysMs
+      }
+      if (topPeriod === 'month') {
+        return toLocalMonthKey(s.createdAt) === thisMonthKey
+      }
+      return true
+    })
+
+    const map = {}
+    for (const s of scopedSales) {
+      for (const it of s.items || []) {
+        const key = it.id || it.name
+        const currentItem = items.find((x) => x.id === it.id || x.name === it.name)
+        if (!map[key]) {
+          map[key] = {
+            id: key,
+            name: currentItem?.name || it.name,
+            emoji: currentItem?.emoji || '🍪',
+            soldQty: 0,
+            revenue: 0,
+            stock: currentItem ? Number(currentItem.stock || 0) : null,
+          }
+        }
+        const q = Number(it.qty || 0)
+        map[key].soldQty += q
+        map[key].revenue += Number(it.sellPrice || 0) * q
+      }
+    }
+
+    const sorted = Object.values(map)
+      .filter((x) => x.soldQty > 0)
+      .sort((a, b) => b.soldQty - a.soldQty || b.revenue - a.revenue)
+
+    const n = sorted.length
+    const level3Cutoff = Math.max(1, Math.min(3, Math.ceil(n * 0.2)))
+    const level2Cutoff = Math.max(level3Cutoff, Math.ceil(n * 0.55))
+
+    return sorted.map((row, idx) => {
+      const level = idx < level3Cutoff ? 3 : idx < level2Cutoff ? 2 : 1
+      return { ...row, rank: idx + 1, level }
+    })
+  }, [sales, items, topPeriod, thisMonthKey])
+
+  // Combined Stock In/Out History (real pos_stock_logs + deduped historical sales outflows)
+  const ledgerData = useMemo(() => {
+    const existingIds = new Set(stockLogs.map((l) => l.id))
+    const historicalOutflows = []
+    for (const s of sales) {
+      for (const it of s.items || []) {
+        const detId = `log_sale_${s.id}_${it.id}`
+        if (!existingIds.has(detId)) {
+          const currentItem = items.find((x) => x.id === it.id || x.name === it.name)
+          historicalOutflows.push({
+            id: detId,
+            createdAt: s.createdAt,
+            itemId: it.id,
+            itemName: it.name,
+            emoji: currentItem?.emoji || '🍪',
+            changeQty: -Number(it.qty || 0),
+            prevStock: null,
+            newStock: null,
+            actionType: 'sale',
+            note: `အရောင်း (${s.paymentMethod || 'လက်ငင်း'})${s.note ? ` · ${s.note}` : ''}`,
+          })
+        }
+      }
+    }
+
+    const allLogs = [...stockLogs, ...historicalOutflows].sort((a, b) =>
+      String(b.createdAt).localeCompare(String(a.createdAt))
+    )
+
+    const q = logSearch.trim().toLowerCase()
+    const filtered = allLogs.filter((l) => {
+      if (logFilter === 'in' && l.changeQty <= 0) return false
+      if (logFilter === 'out' && l.changeQty >= 0) return false
+      if (logDateFilter === 'today' && toLocalDateKey(l.createdAt) !== todayKey) {
+        return false
+      }
+      if (
+        logDateFilter === 'custom' &&
+        toLocalDateKey(l.createdAt) !== logCustomDate
+      ) {
+        return false
+      }
+      if (
+        q &&
+        !String(l.itemName || '').toLowerCase().includes(q) &&
+        !String(l.note || '').toLowerCase().includes(q)
+      ) {
+        return false
+      }
+      return true
+    })
+
+    let totalIn = 0
+    let totalOut = 0
+    for (const l of filtered) {
+      if (l.changeQty > 0) totalIn += l.changeQty
+      else totalOut += Math.abs(l.changeQty)
+    }
+
+    return { filtered, totalIn, totalOut }
+  }, [stockLogs, sales, items, logFilter, logDateFilter, logCustomDate, logSearch, todayKey])
 
   const handleSaveShopName = (e) => {
     e.preventDefault()
@@ -695,15 +872,25 @@ export default function App() {
                           <div className="text-xs text-lime-400 font-extrabold mt-0.5">
                             ရောင်းဈေး: {formatMMK(item.sellPrice)}
                           </div>
-                          <div className="flex items-center gap-1.5 mt-2">
+                          <div className="flex flex-wrap items-center gap-1.5 mt-2">
                             <span className="text-xs font-extrabold px-2 py-0.5 rounded-lg bg-white/5 border border-white/10 text-zinc-200">
                               လက်ကျန်: {item.stock} ခု
                             </span>
                             <button
+                              onClick={() => {
+                                setRestockTarget(item)
+                                setRestockQty('4')
+                                setRestockNote('')
+                              }}
+                              className="px-2 py-0.5 rounded-lg bg-lime-400 text-black text-[11px] font-extrabold cursor-pointer"
+                            >
+                              + ထည့်
+                            </button>
+                            <button
                               onClick={() => handleQuickRestock(item, 5)}
                               className="px-2 py-0.5 rounded-lg bg-lime-400/15 hover:bg-lime-400/25 text-lime-300 text-[11px] font-bold cursor-pointer"
                             >
-                              +5 ထပ်ဖြည့်
+                              +5
                             </button>
                             <button
                               onClick={() => handleQuickRestock(item, 10)}
@@ -739,7 +926,314 @@ export default function App() {
           </div>
         )}
 
-        {/* ================= TAB 3: ACCOUNTING REPORT + PASSCODE PROFIT VAULT ================= */}
+        {/* ================= TAB 3: STOCK LEDGER, VALUATION & 3-LEVEL STAR RANKING ================= */}
+        {tab === 'ledger' && (
+          <div className="space-y-4">
+            {/* 1. Live Remaining Inventory Valuation */}
+            <div className="grid grid-cols-2 gap-3">
+              <div className="bg-[#131815] rounded-2xl p-4 border border-white/10">
+                <div className="text-[11px] font-bold text-zinc-400">
+                  လက်ကျန်မုန့် စုစုပေါင်း
+                </div>
+                <div className="text-xl font-extrabold text-white mt-1">
+                  {inventoryStats.totalUnits.toLocaleString('en-US')} ခု
+                </div>
+                <div className="text-[11px] text-zinc-400 mt-0.5">
+                  {items.length} မျိုး{' '}
+                  {inventoryStats.outOfStock > 0 && (
+                    <span className="text-rose-400 font-bold">
+                      · ကုန်နေ {inventoryStats.outOfStock} မျိုး
+                    </span>
+                  )}
+                </div>
+              </div>
+
+              <div className="bg-[#131D15] rounded-2xl p-4 border border-lime-400/35">
+                <div className="text-[11px] font-bold text-lime-300">
+                  လက်ကျန်တန်ဖိုး (ရောင်းဈေး)
+                </div>
+                <div className="text-xl font-extrabold text-lime-400 mt-1">
+                  {formatMMK(inventoryStats.retailValue)}
+                </div>
+                <div className="text-[11px] text-lime-200/70 mt-0.5">
+                  လက်ကျန်ပစ္စည်း အားလုံးတန်ဖိုး
+                </div>
+              </div>
+            </div>
+
+            {profitUnlocked && (
+              <div className="grid grid-cols-2 gap-3">
+                <div className="bg-[#131815] rounded-2xl p-3.5 border border-white/10">
+                  <div className="text-[10px] font-bold text-zinc-400">
+                    လက်ကျန် အရင်းတန်ဖိုး (Unlocked)
+                  </div>
+                  <div className="text-base font-extrabold text-zinc-200 mt-0.5">
+                    {formatMMK(inventoryStats.costValue)}
+                  </div>
+                </div>
+                <div className="bg-[#131815] rounded-2xl p-3.5 border border-lime-400/25">
+                  <div className="text-[10px] font-bold text-lime-300">
+                    ရောင်းကုန်ရင် ရမယ့်အမြတ်
+                  </div>
+                  <div className="text-base font-extrabold text-lime-400 mt-0.5">
+                    +{formatMMK(inventoryStats.expectedProfit)}
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {/* 2. Top-Selling Items with 3-Level Colored Star Ratings */}
+            <div className="bg-[#131815] rounded-2xl p-4 border border-white/10 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h3 className="font-extrabold text-sm text-white flex items-center gap-1.5">
+                    <Star className="w-4 h-4 text-amber-400 fill-amber-400" />
+                    <span>အရောင်းရဆုံး မုန့်များ (Star Level)</span>
+                  </h3>
+                  <div className="flex flex-wrap gap-2 mt-1 text-[10px] font-bold">
+                    <span className="text-amber-400">★★★ Level 3 (အရောင်းရဆုံး)</span>
+                    <span className="text-lime-400">★★ Level 2 (ရောင်းအားကောင်း)</span>
+                    <span className="text-sky-400">★ Level 1 (ပုံမှန်)</span>
+                  </div>
+                </div>
+
+                <div className="flex gap-1">
+                  {[
+                    { id: 'week', label: 'ဒီအပတ်' },
+                    { id: 'month', label: 'ဒီလ' },
+                    { id: 'all', label: 'အားလုံး' },
+                  ].map((p) => (
+                    <button
+                      key={p.id}
+                      onClick={() => setTopPeriod(p.id)}
+                      className={`px-2.5 py-1 rounded-lg text-[11px] font-extrabold cursor-pointer ${
+                        topPeriod === p.id
+                          ? 'bg-lime-400 text-black'
+                          : 'bg-white/5 text-zinc-400 hover:text-white'
+                      }`}
+                    >
+                      {p.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {topSellers.length === 0 ? (
+                <p className="text-xs text-zinc-500 text-center py-6">
+                  ဒီအချိန်အတွင်း ရောင်းထားသော စာရင်းမရှိသေးပါ။
+                </p>
+              ) : (
+                <div className="space-y-2 max-h-80 overflow-y-auto pr-0.5">
+                  {topSellers.map((row) => {
+                    const starBadge =
+                      row.level === 3
+                        ? {
+                            stars: '★★★',
+                            cls: 'bg-amber-400/15 text-amber-300 border-amber-400/40',
+                          }
+                        : row.level === 2
+                          ? {
+                              stars: '★★',
+                              cls: 'bg-lime-400/15 text-lime-300 border-lime-400/40',
+                            }
+                          : {
+                              stars: '★',
+                              cls: 'bg-sky-400/15 text-sky-300 border-sky-400/40',
+                            }
+                    return (
+                      <div
+                        key={row.id}
+                        className="p-2.5 rounded-xl bg-[#0A0D0B] border border-white/10 flex items-center justify-between gap-2"
+                      >
+                        <div className="flex items-center gap-2.5 min-w-0">
+                          <span className="text-[11px] font-extrabold text-zinc-500 w-5 text-center shrink-0">
+                            #{row.rank}
+                          </span>
+                          <span className="text-xl shrink-0">{row.emoji}</span>
+                          <div className="min-w-0">
+                            <div className="flex items-center gap-1.5">
+                              <span className="font-bold text-xs sm:text-sm text-white truncate">
+                                {row.name}
+                              </span>
+                              <span
+                                className={`text-[10px] font-extrabold px-1.5 py-0.5 rounded-full border shrink-0 ${starBadge.cls}`}
+                              >
+                                {starBadge.stars}
+                              </span>
+                            </div>
+                            <div className="text-[11px] text-zinc-400 mt-0.5">
+                              ရောင်းရ: <span className="font-bold text-white">{row.soldQty} ခု</span>
+                              {row.stock !== null && (
+                                <span
+                                  className={`ml-2 font-bold ${
+                                    row.stock <= 0
+                                      ? 'text-rose-400'
+                                      : row.stock <= 3
+                                        ? 'text-amber-300'
+                                        : 'text-zinc-400'
+                                  }`}
+                                >
+                                  · {row.stock <= 0 ? 'ကုန်ပြီ' : `ကျန် ${row.stock}`}
+                                </span>
+                              )}
+                            </div>
+                          </div>
+                        </div>
+
+                        <div className="text-right shrink-0">
+                          <div className="text-xs font-extrabold text-lime-400">
+                            {formatMMK(row.revenue)}
+                          </div>
+                        </div>
+                      </div>
+                    )
+                  })}
+                </div>
+              )}
+            </div>
+
+            {/* 3. Stock Inflow & Outflow History Log */}
+            <div className="bg-[#131815] rounded-2xl p-4 border border-white/10 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h3 className="font-extrabold text-sm text-white flex items-center gap-1.5">
+                  <ArrowLeftRight className="w-4 h-4 text-lime-400" />
+                  <span>မုန့်အဝင် / အထွက် မှတ်တမ်း</span>
+                </h3>
+                <div className="flex gap-1.5 text-[11px] font-extrabold">
+                  <span className="px-2 py-0.5 rounded-lg bg-lime-400/15 text-lime-300 border border-lime-400/30">
+                    အဝင် +{ledgerData.totalIn}
+                  </span>
+                  <span className="px-2 py-0.5 rounded-lg bg-rose-500/15 text-rose-300 border border-rose-500/30">
+                    အထွက် -{ledgerData.totalOut}
+                  </span>
+                </div>
+              </div>
+
+              <div className="relative">
+                <Search className="w-3.5 h-3.5 text-zinc-500 absolute left-3 top-1/2 -translate-y-1/2" />
+                <input
+                  type="text"
+                  value={logSearch}
+                  onChange={(e) => setLogSearch(e.target.value)}
+                  placeholder="မုန့်နာမည် (ဥပမာ - အာလူးကြော်) ရှာကြည့်မယ်..."
+                  className="w-full pl-9 pr-3 py-2 rounded-xl bg-[#0A0D0B] border border-white/10 focus:border-lime-400/60 outline-none text-xs text-white placeholder:text-zinc-500"
+                />
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex gap-1">
+                  {[
+                    { id: 'all', label: 'အားလုံး' },
+                    { id: 'in', label: 'အဝင် (+)' },
+                    { id: 'out', label: 'အထွက် (-)' },
+                  ].map((f) => (
+                    <button
+                      key={f.id}
+                      onClick={() => setLogFilter(f.id)}
+                      className={`px-2.5 py-1 rounded-lg text-[11px] font-extrabold cursor-pointer ${
+                        logFilter === f.id
+                          ? 'bg-lime-400 text-black'
+                          : 'bg-white/5 text-zinc-400 hover:text-white'
+                      }`}
+                    >
+                      {f.label}
+                    </button>
+                  ))}
+                </div>
+
+                <div className="flex items-center gap-1">
+                  {[
+                    { id: 'all', label: 'ရက်အားလုံး' },
+                    { id: 'today', label: 'ဒီနေ့' },
+                  ].map((d) => (
+                    <button
+                      key={d.id}
+                      onClick={() => setLogDateFilter(d.id)}
+                      className={`px-2.5 py-1 rounded-lg text-[11px] font-extrabold cursor-pointer ${
+                        logDateFilter === d.id
+                          ? 'bg-white text-black'
+                          : 'bg-white/5 text-zinc-400 hover:text-white'
+                      }`}
+                    >
+                      {d.label}
+                    </button>
+                  ))}
+                  <input
+                    type="date"
+                    value={logCustomDate}
+                    onChange={(e) => {
+                      setLogCustomDate(e.target.value)
+                      setLogDateFilter('custom')
+                    }}
+                    className="px-2 py-1 rounded-lg border border-white/15 text-[11px] font-bold bg-[#0A0D0B] text-white"
+                  />
+                </div>
+              </div>
+
+              {ledgerData.filtered.length === 0 ? (
+                <p className="text-xs text-zinc-500 text-center py-6">
+                  အဝင်/အထွက် မှတ်တမ်း မရှိသေးပါ။
+                </p>
+              ) : (
+                <div className="space-y-2 max-h-96 overflow-y-auto pr-0.5">
+                  {ledgerData.filtered.slice(0, 120).map((log) => {
+                    const isIn = log.changeQty > 0
+                    return (
+                      <div
+                        key={log.id}
+                        className="p-2.5 rounded-xl bg-[#0A0D0B] border border-white/10 flex items-center justify-between gap-2"
+                      >
+                        <div className="flex items-center gap-2.5 min-w-0">
+                          <div
+                            className={`w-8 h-8 rounded-xl flex items-center justify-center shrink-0 ${
+                              isIn
+                                ? 'bg-lime-400/15 text-lime-400'
+                                : 'bg-rose-500/15 text-rose-400'
+                            }`}
+                          >
+                            {isIn ? (
+                              <ArrowDownLeft className="w-4 h-4" />
+                            ) : (
+                              <ArrowUpRight className="w-4 h-4" />
+                            )}
+                          </div>
+                          <div className="min-w-0">
+                            <div className="flex items-center gap-1.5">
+                              <span className="text-sm">{log.emoji}</span>
+                              <span className="font-bold text-xs text-white truncate">
+                                {log.itemName}
+                              </span>
+                            </div>
+                            <div className="text-[10px] text-zinc-400 mt-0.5 truncate">
+                              {toLocalDateKey(log.createdAt)} · {formatTime(log.createdAt)} · {log.note}
+                            </div>
+                          </div>
+                        </div>
+
+                        <div className="text-right shrink-0">
+                          <div
+                            className={`text-xs font-extrabold ${
+                              isIn ? 'text-lime-400' : 'text-rose-400'
+                            }`}
+                          >
+                            {isIn ? `+${log.changeQty}` : log.changeQty} ခု
+                          </div>
+                          {log.prevStock !== null && log.newStock !== null && (
+                            <div className="text-[10px] text-zinc-500">
+                              {log.prevStock} → {log.newStock}
+                            </div>
+                          )}
+                        </div>
+                      </div>
+                    )
+                  })}
+                </div>
+              )}
+            </div>
+          </div>
+        )}
+
+        {/* ================= TAB 4: ACCOUNTING REPORT + PASSCODE PROFIT VAULT ================= */}
         {tab === 'report' && (
           <div className="space-y-4">
             {/* Scope & Date Filter */}
@@ -902,7 +1396,7 @@ export default function App() {
                 <div className="flex flex-wrap gap-2 pt-1 border-t border-white/10">
                   <button
                     type="button"
-                    onClick={() => exportFullBackupJSON(shop, items, sales)}
+                    onClick={() => exportFullBackupJSON(shop, items, sales, stockLogs)}
                     className="px-3 py-1.5 rounded-xl bg-white/10 hover:bg-white/15 text-zinc-200 text-[11px] font-bold flex items-center gap-1.5 cursor-pointer"
                   >
                     <Download className="w-3.5 h-3.5" /> Backup သိမ်းမယ် (.json)
@@ -1068,12 +1562,13 @@ export default function App() {
         </div>
       )}
 
-      {/* Bottom Navigation Bar */}
+      {/* Bottom Navigation Bar (4 Tabs) */}
       <nav className="fixed bottom-0 left-0 right-0 z-30 bg-[#0D110E]/95 backdrop-blur-xl border-t border-white/10">
-        <div className="max-w-3xl mx-auto px-4 py-2 grid grid-cols-3 gap-2">
+        <div className="max-w-3xl mx-auto px-3 py-2 grid grid-cols-4 gap-1.5">
           {[
             { id: 'sell', label: 'အရောင်းမှတ်', icon: ShoppingBag },
             { id: 'stock', label: 'ပစ္စည်းစာရင်း', icon: Package },
+            { id: 'ledger', label: 'ဝင်/ထွက် ★', icon: ArrowLeftRight },
             { id: 'report', label: 'စာရင်းချုပ်', icon: BarChart3 },
           ].map((t) => {
             const Icon = t.icon
@@ -1095,6 +1590,81 @@ export default function App() {
           })}
         </div>
       </nav>
+
+      {/* Custom Stock Inflow Modal (+ ထည့်) */}
+      {restockTarget && (
+        <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4">
+          <form
+            onSubmit={handleCustomRestockSubmit}
+            className="bg-[#121714] border border-lime-400/35 w-full max-w-xs rounded-3xl p-5 space-y-4 shadow-2xl"
+          >
+            <div className="flex items-center justify-between">
+              <div className="flex items-center gap-2 min-w-0">
+                <span className="text-2xl">{restockTarget.emoji || '🍪'}</span>
+                <div className="min-w-0">
+                  <h3 className="font-extrabold text-sm text-white truncate">
+                    {restockTarget.name}
+                  </h3>
+                  <p className="text-[11px] text-zinc-400">
+                    လက်ရှိကျန်: {restockTarget.stock} ခု
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setRestockTarget(null)}
+                className="p-1 rounded-full hover:bg-white/10 text-zinc-400 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div>
+              <label className="text-xs font-bold text-zinc-400 block mb-1">
+                ထပ်ဖြည့်မည့် အရေအတွက် *
+              </label>
+              <input
+                type="text"
+                inputMode="numeric"
+                value={restockQty}
+                onChange={(e) => setRestockQty(e.target.value)}
+                placeholder="ဥပမာ - 4"
+                className="w-full text-center text-xl font-extrabold px-4 py-2.5 rounded-xl bg-[#0A0D0B] border border-white/15 focus:border-lime-400 text-white outline-none"
+                autoFocus
+              />
+            </div>
+
+            <div>
+              <label className="text-xs font-bold text-zinc-400 block mb-1">
+                မှတ်ချက် (မထည့်လည်းရ)
+              </label>
+              <input
+                type="text"
+                value={restockNote}
+                onChange={(e) => setRestockNote(e.target.value)}
+                placeholder="ဥပမာ - ထပ်ဝယ်ဖြည့်"
+                className="w-full px-3.5 py-2 rounded-xl bg-[#0A0D0B] border border-white/15 text-xs text-white outline-none focus:border-lime-400"
+              />
+            </div>
+
+            <div className="flex gap-2">
+              <button
+                type="button"
+                onClick={() => setRestockTarget(null)}
+                className="flex-1 py-2.5 rounded-xl bg-white/10 text-zinc-300 font-bold text-xs cursor-pointer"
+              >
+                မလုပ်တော့ပါ
+              </button>
+              <button
+                type="submit"
+                className="flex-1 py-2.5 rounded-xl bg-lime-400 hover:bg-lime-300 text-black font-extrabold text-xs cursor-pointer"
+              >
+                ✓ ထည့်မယ်
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
 
       {/* Passcode Modal for Unlocking Profit Vault */}
       {pinModalOpen && (

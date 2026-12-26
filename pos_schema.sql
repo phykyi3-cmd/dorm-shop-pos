@@ -31,16 +31,32 @@ create table if not exists pos_sales (
   total_profit int not null default 0
 );
 
+create table if not exists pos_stock_logs (
+  id text primary key,
+  created_at timestamptz default now(),
+  item_id text not null,
+  item_name text not null,
+  emoji text default '🍪',
+  change_qty int not null,
+  prev_stock int not null default 0,
+  new_stock int not null default 0,
+  action_type text not null default 'restock',
+  note text default ''
+);
+
 alter publication supabase_realtime add table pos_shop;
 alter publication supabase_realtime add table pos_items;
 alter publication supabase_realtime add table pos_sales;
+alter publication supabase_realtime add table pos_stock_logs;
 
 alter table pos_shop enable row level security;
 alter table pos_items enable row level security;
 alter table pos_sales enable row level security;
+alter table pos_stock_logs enable row level security;
 
 create policy "Public read pos_shop" on pos_shop for select using (true);
 create policy "Public update pos_shop" on pos_shop for update using (true);
 
 create policy "Public all pos_items" on pos_items for all using (true);
 create policy "Public all pos_sales" on pos_sales for all using (true);
+create policy "Public all pos_stock_logs" on pos_stock_logs for all using (true);

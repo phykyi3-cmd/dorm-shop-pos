@@ -5,11 +5,13 @@ const KEYS = {
   ITEMS: 'dorm_pos_items_v1',
   SALES: 'dorm_pos_sales_v1',
   SHOP: 'dorm_pos_shop_v1',
+  STOCK_LOGS: 'dorm_pos_stock_logs_v1',
   LEGACY_ITEMS_V2: 'dorm_pos_items_v2',
   LEGACY_SALES_V2: 'dorm_pos_sales_v2',
   LEGACY_SHOP_V2: 'dorm_pos_shop_v2',
   KNOWN_ITEM_IDS: 'dorm_pos_known_item_ids_v1',
   KNOWN_SALE_IDS: 'dorm_pos_known_sale_ids_v1',
+  KNOWN_LOG_IDS: 'dorm_pos_known_log_ids_v1',
 }
 
 export const ITEM_CATEGORIES = [
@@ -133,6 +135,10 @@ export function getLocalSalesInstant() {
   return merged
 }
 
+export function getLocalStockLogsInstant() {
+  return readLocal(KEYS.STOCK_LOGS, [])
+}
+
 function withTimeout(promise, ms = 4000) {
   return Promise.race([
     promise,
@@ -169,6 +175,71 @@ function mapSaleFromDb(row) {
   }
 }
 
+function mapStockLogFromDb(row) {
+  return {
+    id: row.id,
+    createdAt: row.created_at,
+    itemId: row.item_id,
+    itemName: row.item_name,
+    emoji: row.emoji || '🍪',
+    changeQty: Number(row.change_qty || 0),
+    prevStock: Number(row.prev_stock || 0),
+    newStock: Number(row.new_stock || 0),
+    actionType: row.action_type || 'restock',
+    note: row.note || '',
+  }
+}
+
+function appendStockLogInstant(entry) {
+  if (!entry || !entry.changeQty) return getLocalStockLogsInstant()
+  const nowIso = entry.createdAt || new Date().toISOString()
+  const id =
+    entry.id ||
+    `log_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`
+  const logObj = {
+    id,
+    createdAt: nowIso,
+    itemId: String(entry.itemId),
+    itemName: String(entry.itemName || ''),
+    emoji: entry.emoji || '🍪',
+    changeQty: Math.round(Number(entry.changeQty)),
+    prevStock: toSafeInt(entry.prevStock),
+    newStock: toSafeInt(entry.newStock),
+    actionType: entry.actionType || 'restock',
+    note: String(entry.note || ''),
+  }
+
+  const currentLogs = getLocalStockLogsInstant()
+  const nextLogs = [logObj, ...currentLogs].slice(0, 500)
+  writeLocal(KEYS.STOCK_LOGS, nextLogs)
+
+  if (isSupabaseConfigured) {
+    const dbRow = {
+      id: logObj.id,
+      created_at: logObj.createdAt,
+      item_id: logObj.itemId,
+      item_name: logObj.itemName,
+      emoji: logObj.emoji,
+      change_qty: logObj.changeQty,
+      prev_stock: logObj.prevStock,
+      new_stock: logObj.newStock,
+      action_type: logObj.actionType,
+      note: logObj.note,
+    }
+    void withTimeout(supabase.from('pos_stock_logs').upsert(dbRow), 5000)
+      .then(({ error }) => {
+        if (!error) {
+          const known = new Set(readLocal(KEYS.KNOWN_LOG_IDS, []))
+          known.add(id)
+          writeLocal(KEYS.KNOWN_LOG_IDS, [...known])
+        }
+      })
+      .catch(() => {})
+  }
+
+  return nextLogs
+}
+
 let inFlightMigration = null
 export function ensureLocalMigratedToCloud() {
   if (!isSupabaseConfigured) return Promise.resolve()
@@ -177,11 +248,17 @@ export function ensureLocalMigratedToCloud() {
   inFlightMigration = (async () => {
     const localItems = getLocalItemsInstant()
     const localSales = getLocalSalesInstant()
+    const localLogs = getLocalStockLogsInstant()
     const localShop = getLocalShopInstant()
     const knownItemIds = new Set(readLocal(KEYS.KNOWN_ITEM_IDS, []))
     const knownSaleIds = new Set(readLocal(KEYS.KNOWN_SALE_IDS, []))
+    const knownLogIds = new Set(readLocal(KEYS.KNOWN_LOG_IDS, []))
 
-    if (localItems.length === 0 && localSales.length === 0) {
+    if (
+      localItems.length === 0 &&
+      localSales.length === 0 &&
+      localLogs.length === 0
+    ) {
       return
     }
 
@@ -258,6 +335,31 @@ export function ensureLocalMigratedToCloud() {
         if (!error) {
           sRows.forEach((r) => knownSaleIds.add(r.id))
           writeLocal(KEYS.KNOWN_SALE_IDS, [...knownSaleIds])
+        }
+      }
+
+      // Sync any unsynced local stock logs if table exists
+      const logsToUpload = localLogs.filter((l) => !knownLogIds.has(String(l.id)))
+      if (logsToUpload.length > 0) {
+        const lRows = logsToUpload.map((l) => ({
+          id: String(l.id),
+          created_at: l.createdAt || new Date().toISOString(),
+          item_id: String(l.itemId || ''),
+          item_name: String(l.itemName || ''),
+          emoji: l.emoji || '🍪',
+          change_qty: Math.round(Number(l.changeQty || 0)),
+          prev_stock: toSafeInt(l.prevStock),
+          new_stock: toSafeInt(l.newStock),
+          action_type: l.actionType || 'restock',
+          note: l.note || '',
+        }))
+        const { error } = await withTimeout(
+          supabase.from('pos_stock_logs').upsert(lRows),
+          5000
+        )
+        if (!error) {
+          lRows.forEach((r) => knownLogIds.add(r.id))
+          writeLocal(KEYS.KNOWN_LOG_IDS, [...knownLogIds])
         }
       }
     } catch {
@@ -345,26 +447,94 @@ export async function fetchItems() {
   return localItems
 }
 
-// Synchronous instant local save + non-blocking background cloud sync!
+// --- STOCK LOGS ---
+export async function fetchStockLogs() {
+  const localLogs = getLocalStockLogsInstant()
+  if (isSupabaseConfigured) {
+    try {
+      const { data, error } = await withTimeout(
+        supabase
+          .from('pos_stock_logs')
+          .select('*')
+          .order('created_at', { ascending: false })
+          .limit(300),
+        4000
+      )
+      if (!error && data) {
+        const mapped = data.map(mapStockLogFromDb)
+        const cloudIds = new Set(mapped.map((x) => x.id))
+        const knownIds = new Set(readLocal(KEYS.KNOWN_LOG_IDS, []))
+        const unsyncedLocal = localLogs.filter(
+          (l) => !cloudIds.has(l.id) && !knownIds.has(l.id)
+        )
+        const merged = mergeById(unsyncedLocal, mapped).sort((a, b) =>
+          String(b.createdAt).localeCompare(String(a.createdAt))
+        )
+        if (mapped.length > 0) {
+          writeLocal(
+            KEYS.KNOWN_LOG_IDS,
+            [...new Set([...knownIds, ...mapped.map((x) => x.id)])]
+          )
+          writeLocal(KEYS.STOCK_LOGS, merged)
+        }
+        return merged.length > 0 ? merged : localLogs
+      }
+    } catch {
+      // ignore if table not created yet or offline
+    }
+  }
+  return localLogs
+}
+
+// Synchronous instant local save + automatic stock movement log + background cloud sync!
 export function upsertItemInstant(item) {
   const id = item.id || `it_${Date.now()}`
+  const newStock = toSafeInt(item.stock)
   const dbRow = {
     id,
     name: String(item.name || '').trim(),
     category: item.category || 'မုန့်မျိုးစုံ',
     cost_price: toSafeInt(item.costPrice),
     sell_price: toSafeInt(item.sellPrice),
-    stock: toSafeInt(item.stock),
+    stock: newStock,
     emoji: item.emoji || '🍪',
   }
 
   const list = getLocalItemsInstant()
-  const mapped = mapItemFromDb({ ...dbRow, created_at: new Date().toISOString() })
-  const exists = list.some((x) => x.id === id)
-  const nextList = exists
+  const existing = list.find((x) => x.id === id)
+  const prevStock = existing ? toSafeInt(existing.stock) : 0
+  const delta = newStock - prevStock
+
+  const mapped = mapItemFromDb({ ...dbRow, created_at: existing?.createdAt || new Date().toISOString() })
+  const nextList = existing
     ? list.map((x) => (x.id === id ? mapped : x))
     : [mapped, ...list]
   writeLocal(KEYS.ITEMS, nextList)
+
+  let nextLogs = getLocalStockLogsInstant()
+  if (!existing && newStock > 0) {
+    nextLogs = appendStockLogInstant({
+      itemId: id,
+      itemName: dbRow.name,
+      emoji: dbRow.emoji,
+      changeQty: newStock,
+      prevStock: 0,
+      newStock,
+      actionType: 'add',
+      note: 'ပစ္စည်းအသစ်ထည့်',
+    })
+  } else if (existing && delta !== 0) {
+    nextLogs = appendStockLogInstant({
+      itemId: id,
+      itemName: dbRow.name,
+      emoji: dbRow.emoji,
+      changeQty: delta,
+      prevStock,
+      newStock,
+      actionType: delta > 0 ? 'restock' : 'adjust',
+      note: delta > 0 ? 'Stock ထပ်ဖြည့် (Edit)' : 'လက်ကျန်ပြင်ဆင် (Edit)',
+    })
+  }
 
   if (isSupabaseConfigured) {
     void withTimeout(supabase.from('pos_items').upsert(dbRow), 5000)
@@ -378,21 +548,40 @@ export function upsertItemInstant(item) {
       .catch(() => {})
   }
 
-  return nextList
+  return { nextList, nextLogs }
 }
 
-export function adjustItemStockInstant(id, newStock) {
+export function adjustItemStockInstant(id, newStock, note = 'Stock ထပ်ဖြည့်') {
   const safeStock = toSafeInt(newStock)
   const list = getLocalItemsInstant()
+  const existing = list.find((x) => x.id === id)
+  const prevStock = existing ? toSafeInt(existing.stock) : 0
+  const delta = safeStock - prevStock
+
   const nextList = list.map((x) => (x.id === id ? { ...x, stock: safeStock } : x))
   writeLocal(KEYS.ITEMS, nextList)
+
+  let nextLogs = getLocalStockLogsInstant()
+  if (existing && delta !== 0) {
+    nextLogs = appendStockLogInstant({
+      itemId: id,
+      itemName: existing.name,
+      emoji: existing.emoji,
+      changeQty: delta,
+      prevStock,
+      newStock: safeStock,
+      actionType: delta > 0 ? 'restock' : 'adjust',
+      note,
+    })
+  }
+
   if (isSupabaseConfigured) {
     void withTimeout(
       supabase.from('pos_items').update({ stock: safeStock }).eq('id', id),
       4000
     ).catch(() => {})
   }
-  return nextList
+  return { nextList, nextLogs }
 }
 
 export function removeItemInstant(id) {
@@ -446,7 +635,7 @@ export async function fetchSales() {
   return localSales
 }
 
-// Synchronous instant sale + stock deduction + non-blocking background cloud sync!
+// Synchronous instant sale + stock deduction + stock outflow logs + background cloud sync!
 export function recordSaleInstant(sale, currentItems) {
   const id = sale.id || `sale_${Date.now()}`
   const dbRow = {
@@ -471,6 +660,26 @@ export function recordSaleInstant(sale, currentItems) {
     return { ...it, stock: Math.max(0, toSafeInt(it.stock) - toSafeInt(sold.qty)) }
   })
   writeLocal(KEYS.ITEMS, nextItems)
+
+  let nextLogs = getLocalStockLogsInstant()
+  for (const sold of sale.items || []) {
+    const existing = currentItems.find((x) => x.id === sold.id)
+    const prevStock = existing ? toSafeInt(existing.stock) : 0
+    const qty = toSafeInt(sold.qty)
+    const newStock = Math.max(0, prevStock - qty)
+    nextLogs = appendStockLogInstant({
+      id: `log_sale_${id}_${sold.id}`,
+      createdAt: dbRow.created_at,
+      itemId: sold.id,
+      itemName: sold.name,
+      emoji: existing?.emoji || '🍪',
+      changeQty: -qty,
+      prevStock,
+      newStock,
+      actionType: 'sale',
+      note: `အရောင်း (${sale.paymentMethod})${sale.note ? ` · ${sale.note}` : ''}`,
+    })
+  }
 
   if (isSupabaseConfigured) {
     void (async () => {
@@ -507,7 +716,7 @@ export function recordSaleInstant(sale, currentItems) {
     })()
   }
 
-  return { nextSales, nextItems }
+  return { nextSales, nextItems, nextLogs }
 }
 
 export function deleteSaleAndRestoreStockInstant(sale, currentItems) {
@@ -521,6 +730,23 @@ export function deleteSaleAndRestoreStockInstant(sale, currentItems) {
     return { ...it, stock: toSafeInt(it.stock) + toSafeInt(sold.qty) }
   })
   writeLocal(KEYS.ITEMS, nextItems)
+
+  let nextLogs = getLocalStockLogsInstant()
+  for (const sold of sale.items || []) {
+    const existing = currentItems.find((x) => x.id === sold.id)
+    const prevStock = existing ? toSafeInt(existing.stock) : 0
+    const qty = toSafeInt(sold.qty)
+    nextLogs = appendStockLogInstant({
+      itemId: sold.id,
+      itemName: sold.name,
+      emoji: existing?.emoji || '🍪',
+      changeQty: qty,
+      prevStock,
+      newStock: prevStock + qty,
+      actionType: 'restore',
+      note: 'အရောင်းဖျက် ပြန်ပေါင်း',
+    })
+  }
 
   if (isSupabaseConfigured) {
     void (async () => {
@@ -546,7 +772,7 @@ export function deleteSaleAndRestoreStockInstant(sale, currentItems) {
     })()
   }
 
-  return { nextSales, nextItems }
+  return { nextSales, nextItems, nextLogs }
 }
 
 export function markSalePaidInstant(saleId) {
@@ -585,6 +811,7 @@ export function subscribePosAll(onChange) {
       .on('postgres_changes', { event: '*', schema: 'public', table: 'pos_shop' }, debounced)
       .on('postgres_changes', { event: '*', schema: 'public', table: 'pos_items' }, debounced)
       .on('postgres_changes', { event: '*', schema: 'public', table: 'pos_sales' }, debounced)
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'pos_stock_logs' }, debounced)
       .subscribe()
   }
 
@@ -596,13 +823,14 @@ export function subscribePosAll(onChange) {
   }
 }
 
-export function exportFullBackupJSON(shop, items, sales) {
+export function exportFullBackupJSON(shop, items, sales, stockLogs = []) {
   const payload = {
     version: 1,
     exportedAt: new Date().toISOString(),
     shop,
     items,
     sales,
+    stockLogs,
   }
   const blob = new Blob([JSON.stringify(payload, null, 2)], {
     type: 'application/json',
@@ -622,10 +850,12 @@ export async function restoreFullBackupJSON(backupData) {
   const shop = backupData.shop?.name ? backupData.shop : DEFAULT_SHOP
   const items = backupData.items || []
   const sales = backupData.sales || []
+  const stockLogs = backupData.stockLogs || []
 
   writeLocal(KEYS.SHOP, shop)
   writeLocal(KEYS.ITEMS, items)
   writeLocal(KEYS.SALES, sales)
+  if (stockLogs.length > 0) writeLocal(KEYS.STOCK_LOGS, stockLogs)
 
   if (isSupabaseConfigured) {
     void withTimeout(
