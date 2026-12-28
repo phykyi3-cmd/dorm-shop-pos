@@ -130,6 +130,7 @@ export default function App() {
 
   // Report state
   const todayKey = toLocalDateKey()
+  const yesterdayKey = toLocalDateKey(new Date(Date.now() - 86400000).toISOString())
   const thisMonthKey = toLocalMonthKey()
   const [reportScope, setReportScope] = useState('daily') // daily | monthly | all
   const [reportDate, setReportDate] = useState(todayKey)
@@ -535,13 +536,34 @@ export default function App() {
     }
   }, [sales, expenses, reportScope, reportDate, reportMonth])
 
-  // Daily Restock Summary (ဒီနေ့ ဖြည့်လိုက်တဲ့ ပစ္စည်းစာရင်း သီးသန့်)
+  // Daily Restock Summary (ဒီနေ့ / မနေ့က / နေ့ရက်အလိုက် ပစ္စည်းဖြည့်မှတ်တမ်း သီးသန့်)
   const dailyRestockSummary = useMemo(() => {
-    const dayLogs = stockLogs.filter(
-      (l) =>
-        l.changeQty > 0 &&
-        ['add', 'restock'].includes(l.actionType) &&
-        toLocalDateKey(l.createdAt) === restockDate
+    const allRestockLogs = stockLogs.filter(
+      (l) => l.changeQty > 0 && ['add', 'restock'].includes(l.actionType)
+    )
+
+    // Group by date for Daily Restock History
+    const byDateMap = {}
+    for (const l of allRestockLogs) {
+      const dKey = toLocalDateKey(l.createdAt) || 'Unknown'
+      const matched = items.find((x) => x.id === l.itemId || x.name === l.itemName)
+      const qty = Number(l.changeQty || 0)
+      const retail = qty * Number(matched?.sellPrice || 0)
+      const cost = qty * Number(matched?.costPrice || 0)
+      if (!byDateMap[dKey]) {
+        byDateMap[dKey] = { date: dKey, totalQty: 0, retailValue: 0, costValue: 0, count: 0 }
+      }
+      byDateMap[dKey].totalQty += qty
+      byDateMap[dKey].retailValue += retail
+      byDateMap[dKey].costValue += cost
+      byDateMap[dKey].count += 1
+    }
+    const history = Object.values(byDateMap).sort((a, b) =>
+      b.date.localeCompare(a.date)
+    )
+
+    const dayLogs = allRestockLogs.filter(
+      (l) => toLocalDateKey(l.createdAt) === restockDate
     )
 
     const itemMap = {}
@@ -580,6 +602,7 @@ export default function App() {
       totalRetailValue,
       totalCostValue,
       itemsList: Object.values(itemMap).sort((a, b) => b.qty - a.qty),
+      history,
     }
   }, [stockLogs, items, restockDate])
 
@@ -1126,7 +1149,7 @@ export default function App() {
               </div>
             )}
 
-            {/* 1.5 Dedicated Daily Restock Record (ဒီနေ့ ဖြည့်လိုက်တဲ့ ပစ္စည်းစာရင်း သီးသန့်) */}
+            {/* 1.5 Dedicated Daily Restock Record (နေ့စဉ် ပစ္စည်းဖြည့်မှတ်တမ်း သီးသန့်) */}
             <div className="bg-[#131815] rounded-2xl p-4 border border-lime-400/35 space-y-3">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div>
@@ -1134,31 +1157,49 @@ export default function App() {
                     📦 နေ့စဉ် ပစ္စည်းဖြည့်မှတ်တမ်း (သီးသန့်)
                   </h3>
                   <p className="text-[11px] text-zinc-400">
-                    ပစ္စည်းဝယ်ဖြည့်သမျှ အရေအတွက်နှင့် စုစုပေါင်းတန်ဖိုး
+                    ရက်စွဲအလိုက် (ဒီနေ့ / မနေ့က) ဖြည့်ထားသော ပစ္စည်းနှင့် တန်ဖိုး
                   </p>
                 </div>
-                <div className="flex items-center gap-1.5">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => setRestockDate(todayKey)}
+                    className={`px-2.5 py-1 rounded-lg text-[11px] font-extrabold cursor-pointer ${
+                      restockDate === todayKey
+                        ? 'bg-lime-400 text-black'
+                        : 'bg-white/5 text-zinc-300 hover:bg-white/10'
+                    }`}
+                  >
+                    ဒီနေ့
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setRestockDate(yesterdayKey)}
+                    className={`px-2.5 py-1 rounded-lg text-[11px] font-extrabold cursor-pointer ${
+                      restockDate === yesterdayKey
+                        ? 'bg-lime-400 text-black'
+                        : 'bg-white/5 text-zinc-300 hover:bg-white/10'
+                    }`}
+                  >
+                    မနေ့က
+                  </button>
                   <input
                     type="date"
                     value={restockDate}
                     onChange={(e) => setRestockDate(e.target.value)}
-                    className="px-2.5 py-1 rounded-xl border border-white/15 text-[11px] font-bold bg-[#0A0D0B] text-white"
+                    className="px-2 py-1 rounded-lg border border-white/15 text-[11px] font-bold bg-[#0A0D0B] text-white"
                   />
-                  {restockDate !== todayKey && (
-                    <button
-                      onClick={() => setRestockDate(todayKey)}
-                      className="px-2 py-1 rounded-lg bg-lime-400/15 text-lime-300 text-[11px] font-bold cursor-pointer"
-                    >
-                      ဒီနေ့
-                    </button>
-                  )}
                 </div>
               </div>
 
               <div className="grid grid-cols-2 gap-2.5">
                 <div className="bg-[#0A0D0B] rounded-xl p-3 border border-white/10">
                   <div className="text-[10px] font-bold text-zinc-400">
-                    ဖြည့်ထားသော စုစုပေါင်းအရေအတွက်
+                    {restockDate === todayKey
+                      ? 'ဒီနေ့ ဖြည့်ထားသော အရေအတွက်'
+                      : restockDate === yesterdayKey
+                        ? 'မနေ့က ဖြည့်ထားသော အရေအတွက်'
+                        : `${restockDate} ဖြည့်ထားသော အရေအတွက်`}
                   </div>
                   <div className="text-lg font-extrabold text-lime-400 mt-0.5">
                     +{dailyRestockSummary.totalQty} ခု
@@ -1169,7 +1210,11 @@ export default function App() {
                 </div>
                 <div className="bg-[#0A0D0B] rounded-xl p-3 border border-lime-400/25">
                   <div className="text-[10px] font-bold text-lime-300">
-                    ဖြည့်လိုက်သော ပိုက်ဆံ Total
+                    {restockDate === todayKey
+                      ? 'ဒီနေ့ ဖြည့်လိုက်သော ပိုက်ဆံ'
+                      : restockDate === yesterdayKey
+                        ? 'မနေ့က ဖြည့်လိုက်သော ပိုက်ဆံ'
+                        : `${restockDate} ဖြည့်လိုက်သော ပိုက်ဆံ`}
                   </div>
                   <div className="text-lg font-extrabold text-white mt-0.5">
                     {formatMMK(
@@ -1186,7 +1231,12 @@ export default function App() {
 
               {dailyRestockSummary.itemsList.length === 0 ? (
                 <p className="text-xs text-zinc-500 text-center py-3">
-                  {restockDate === todayKey ? 'ဒီနေ့' : restockDate} တွင် ပစ္စည်းထပ်ဖြည့်ထားခြင်း မရှိသေးပါ။
+                  {restockDate === todayKey
+                    ? 'ဒီနေ့'
+                    : restockDate === yesterdayKey
+                      ? 'မနေ့က'
+                      : restockDate}{' '}
+                  တွင် ပစ္စည်းထပ်ဖြည့်ထားခြင်း မရှိသေးပါ။
                 </p>
               ) : (
                 <div className="divide-y divide-white/10 max-h-56 overflow-y-auto">
@@ -1208,6 +1258,42 @@ export default function App() {
                         </span>
                       </div>
                     </div>
+                  ))}
+                </div>
+              )}
+
+              {/* Daily Restock History (tap any past date to view that day's restock) */}
+              {dailyRestockSummary.history.length > 0 && (
+                <div className="pt-2 border-t border-white/10 space-y-1.5 max-h-40 overflow-y-auto">
+                  <div className="text-[10px] font-bold text-zinc-400">
+                    နေ့ရက်အလိုက် ဖြည့်ခဲ့သော မှတ်တမ်းများ (နှိပ်ပြီး ကြည့်နိုင်)
+                  </div>
+                  {dailyRestockSummary.history.slice(0, 14).map((d) => (
+                    <button
+                      key={d.date}
+                      type="button"
+                      onClick={() => setRestockDate(d.date)}
+                      className={`w-full px-2.5 py-2 rounded-xl border text-left flex items-center justify-between gap-2 text-[11px] transition cursor-pointer ${
+                        restockDate === d.date
+                          ? 'bg-lime-400/10 border-lime-400/45'
+                          : 'bg-[#0A0D0B] border-white/5 hover:border-white/20'
+                      }`}
+                    >
+                      <span className="font-extrabold text-white">
+                        📅 {d.date}{' '}
+                        {d.date === todayKey
+                          ? '(ဒီနေ့)'
+                          : d.date === yesterdayKey
+                            ? '(မနေ့က)'
+                            : ''}
+                      </span>
+                      <div className="flex items-center gap-3 shrink-0 font-bold">
+                        <span className="text-lime-400">+{d.totalQty} ခု</span>
+                        <span className="text-zinc-200 w-20 text-right">
+                          {formatMMK(profitUnlocked ? d.costValue : d.retailValue)}
+                        </span>
+                      </div>
+                    </button>
                   ))}
                 </div>
               )}
@@ -1508,21 +1594,35 @@ export default function App() {
               </div>
 
               {reportScope === 'daily' && (
-                <div className="flex items-center gap-2">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => setReportDate(todayKey)}
+                    className={`px-2.5 py-1.5 rounded-xl text-xs font-extrabold cursor-pointer ${
+                      reportDate === todayKey
+                        ? 'bg-lime-400 text-black'
+                        : 'bg-white/5 text-zinc-300 hover:bg-white/10'
+                    }`}
+                  >
+                    ဒီနေ့
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setReportDate(yesterdayKey)}
+                    className={`px-2.5 py-1.5 rounded-xl text-xs font-extrabold cursor-pointer ${
+                      reportDate === yesterdayKey
+                        ? 'bg-lime-400 text-black'
+                        : 'bg-white/5 text-zinc-300 hover:bg-white/10'
+                    }`}
+                  >
+                    မနေ့က
+                  </button>
                   <input
                     type="date"
                     value={reportDate}
                     onChange={(e) => setReportDate(e.target.value)}
                     className="px-3 py-1.5 rounded-xl border border-white/15 text-xs font-bold bg-[#0A0D0B] text-white"
                   />
-                  {reportDate !== todayKey && (
-                    <button
-                      onClick={() => setReportDate(todayKey)}
-                      className="px-2.5 py-1.5 rounded-xl bg-lime-400/15 text-lime-300 text-xs font-bold cursor-pointer"
-                    >
-                      ဒီနေ့
-                    </button>
-                  )}
                 </div>
               )}
 
