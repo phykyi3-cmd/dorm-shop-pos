@@ -1217,14 +1217,10 @@ export default function App() {
                         : `${restockDate} ဖြည့်လိုက်သော ပိုက်ဆံ`}
                   </div>
                   <div className="text-lg font-extrabold text-white mt-0.5">
-                    {formatMMK(
-                      profitUnlocked && dailyRestockSummary.totalCostValue > 0
-                        ? dailyRestockSummary.totalCostValue
-                        : dailyRestockSummary.totalRetailValue
-                    )}
+                    {formatMMK(dailyRestockSummary.totalCostValue)}
                   </div>
                   <div className="text-[10px] text-zinc-500">
-                    {profitUnlocked ? 'အရင်းတန်ဖိုး စုစုပေါင်း' : 'ရောင်းဈေးတန်ဖိုး စုစုပေါင်း'}
+                    အရင်းဈေး စုစုပေါင်း (အမြတ်မပါ)
                   </div>
                 </div>
               </div>
@@ -1254,7 +1250,7 @@ export default function App() {
                           +{r.qty} ခု
                         </span>
                         <span className="font-bold text-zinc-200 w-20 text-right">
-                          {formatMMK(profitUnlocked ? r.costValue : r.retailValue)}
+                          {formatMMK(r.costValue)}
                         </span>
                       </div>
                     </div>
@@ -1290,7 +1286,7 @@ export default function App() {
                       <div className="flex items-center gap-3 shrink-0 font-bold">
                         <span className="text-lime-400">+{d.totalQty} ခု</span>
                         <span className="text-zinc-200 w-20 text-right">
-                          {formatMMK(profitUnlocked ? d.costValue : d.retailValue)}
+                          {formatMMK(d.costValue)}
                         </span>
                       </div>
                     </button>
