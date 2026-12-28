@@ -6,12 +6,14 @@ const KEYS = {
   SALES: 'dorm_pos_sales_v1',
   SHOP: 'dorm_pos_shop_v1',
   STOCK_LOGS: 'dorm_pos_stock_logs_v1',
+  EXPENSES: 'dorm_pos_expenses_v1',
   LEGACY_ITEMS_V2: 'dorm_pos_items_v2',
   LEGACY_SALES_V2: 'dorm_pos_sales_v2',
   LEGACY_SHOP_V2: 'dorm_pos_shop_v2',
   KNOWN_ITEM_IDS: 'dorm_pos_known_item_ids_v1',
   KNOWN_SALE_IDS: 'dorm_pos_known_sale_ids_v1',
   KNOWN_LOG_IDS: 'dorm_pos_known_log_ids_v1',
+  KNOWN_EXPENSE_IDS: 'dorm_pos_known_expense_ids_v1',
 }
 
 export const ITEM_CATEGORIES = [
@@ -139,6 +141,10 @@ export function getLocalStockLogsInstant() {
   return readLocal(KEYS.STOCK_LOGS, [])
 }
 
+export function getLocalExpensesInstant() {
+  return readLocal(KEYS.EXPENSES, [])
+}
+
 function withTimeout(promise, ms = 4000) {
   return Promise.race([
     promise,
@@ -186,6 +192,17 @@ function mapStockLogFromDb(row) {
     prevStock: Number(row.prev_stock || 0),
     newStock: Number(row.new_stock || 0),
     actionType: row.action_type || 'restock',
+    note: row.note || '',
+  }
+}
+
+function mapExpenseFromDb(row) {
+  return {
+    id: row.id,
+    createdAt: row.created_at,
+    expenseDate: row.expense_date || toLocalDateKey(row.created_at),
+    title: row.title || '',
+    amount: Number(row.amount || 0),
     note: row.note || '',
   }
 }
@@ -795,6 +812,96 @@ export function markSalePaidInstant(saleId) {
   return nextSales
 }
 
+// --- EXPENSES (ထွေထွေသုံးစရိတ်) ---
+export async function fetchExpenses() {
+  const localExpenses = getLocalExpensesInstant()
+  if (isSupabaseConfigured) {
+    try {
+      const { data, error } = await withTimeout(
+        supabase
+          .from('pos_expenses')
+          .select('*')
+          .order('created_at', { ascending: false })
+          .limit(300),
+        4000
+      )
+      if (!error && data) {
+        const mapped = data.map(mapExpenseFromDb)
+        const cloudIds = new Set(mapped.map((x) => x.id))
+        const knownIds = new Set(readLocal(KEYS.KNOWN_EXPENSE_IDS, []))
+        const unsyncedLocal = localExpenses.filter(
+          (e) => !cloudIds.has(e.id) && !knownIds.has(e.id)
+        )
+        const merged = mergeById(unsyncedLocal, mapped).sort((a, b) =>
+          String(b.createdAt).localeCompare(String(a.createdAt))
+        )
+        if (mapped.length > 0) {
+          writeLocal(
+            KEYS.KNOWN_EXPENSE_IDS,
+            [...new Set([...knownIds, ...mapped.map((x) => x.id)])]
+          )
+          writeLocal(KEYS.EXPENSES, merged)
+        }
+        return merged.length > 0 ? merged : localExpenses
+      }
+    } catch {
+      // ignore if table not created yet or offline
+    }
+  }
+  return localExpenses
+}
+
+export function addExpenseInstant(expense) {
+  const id = expense.id || `exp_${Date.now()}`
+  const createdAt = expense.createdAt || new Date().toISOString()
+  const expObj = {
+    id,
+    createdAt,
+    expenseDate: expense.expenseDate || toLocalDateKey(createdAt),
+    title: String(expense.title || '').trim(),
+    amount: toSafeInt(expense.amount),
+    note: String(expense.note || '').trim(),
+  }
+
+  const current = getLocalExpensesInstant()
+  const nextExpenses = [expObj, ...current]
+  writeLocal(KEYS.EXPENSES, nextExpenses)
+
+  if (isSupabaseConfigured) {
+    const dbRow = {
+      id: expObj.id,
+      created_at: expObj.createdAt,
+      expense_date: expObj.expenseDate,
+      title: expObj.title,
+      amount: expObj.amount,
+      note: expObj.note,
+    }
+    void withTimeout(supabase.from('pos_expenses').upsert(dbRow), 5000)
+      .then(({ error }) => {
+        if (!error) {
+          const known = new Set(readLocal(KEYS.KNOWN_EXPENSE_IDS, []))
+          known.add(id)
+          writeLocal(KEYS.KNOWN_EXPENSE_IDS, [...known])
+        }
+      })
+      .catch(() => {})
+  }
+
+  return nextExpenses
+}
+
+export function removeExpenseInstant(id) {
+  const current = getLocalExpensesInstant()
+  const nextExpenses = current.filter((e) => e.id !== id)
+  writeLocal(KEYS.EXPENSES, nextExpenses)
+  if (isSupabaseConfigured) {
+    void withTimeout(supabase.from('pos_expenses').delete().eq('id', id), 4000).catch(
+      () => {}
+    )
+  }
+  return nextExpenses
+}
+
 export function subscribePosAll(onChange) {
   let timer = null
   const debounced = () => {
@@ -812,6 +919,7 @@ export function subscribePosAll(onChange) {
       .on('postgres_changes', { event: '*', schema: 'public', table: 'pos_items' }, debounced)
       .on('postgres_changes', { event: '*', schema: 'public', table: 'pos_sales' }, debounced)
       .on('postgres_changes', { event: '*', schema: 'public', table: 'pos_stock_logs' }, debounced)
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'pos_expenses' }, debounced)
       .subscribe()
   }
 
@@ -823,7 +931,7 @@ export function subscribePosAll(onChange) {
   }
 }
 
-export function exportFullBackupJSON(shop, items, sales, stockLogs = []) {
+export function exportFullBackupJSON(shop, items, sales, stockLogs = [], expenses = []) {
   const payload = {
     version: 1,
     exportedAt: new Date().toISOString(),
@@ -831,6 +939,7 @@ export function exportFullBackupJSON(shop, items, sales, stockLogs = []) {
     items,
     sales,
     stockLogs,
+    expenses,
   }
   const blob = new Blob([JSON.stringify(payload, null, 2)], {
     type: 'application/json',

@@ -23,21 +23,25 @@ import {
   Star,
   ArrowDownLeft,
   ArrowUpRight,
+  Receipt,
 } from 'lucide-react'
 import {
   DEFAULT_SHOP,
   ITEM_CATEGORIES,
   QUICK_EMOJIS,
+  addExpenseInstant,
   adjustItemStockInstant,
   deleteSaleAndRestoreStockInstant,
   exportFullBackupJSON,
   exportSalesCSV,
+  fetchExpenses,
   fetchItems,
   fetchSales,
   fetchShop,
   fetchStockLogs,
   formatMMK,
   formatTime,
+  getLocalExpensesInstant,
   getLocalItemsInstant,
   getLocalSalesInstant,
   getLocalShopInstant,
@@ -45,6 +49,7 @@ import {
   markSalePaidInstant,
   normalizeDigits,
   recordSaleInstant,
+  removeExpenseInstant,
   removeItemInstant,
   restoreFullBackupJSON,
   subscribePosAll,
@@ -63,6 +68,7 @@ export default function App() {
   const [items, setItems] = useState(() => getLocalItemsInstant())
   const [sales, setSales] = useState(() => getLocalSalesInstant())
   const [stockLogs, setStockLogs] = useState(() => getLocalStockLogsInstant())
+  const [expenses, setExpenses] = useState(() => getLocalExpensesInstant())
   const [shop, setShop] = useState(() => getLocalShopInstant())
   const [initialLoading, setInitialLoading] = useState(
     () => isSupabaseConfigured && getLocalItemsInstant().length === 0
@@ -111,6 +117,16 @@ export default function App() {
   const [logDateFilter, setLogDateFilter] = useState('all') // all | today | custom
   const [logCustomDate, setLogCustomDate] = useState(() => toLocalDateKey())
   const [logSearch, setLogSearch] = useState('')
+  const [restockDate, setRestockDate] = useState(() => toLocalDateKey())
+
+  // Expenses Modal state (ပစ္စည်းသွားဝယ်တဲ့နေ့ ထွေထွေသုံးစရိတ်)
+  const [expenseModalOpen, setExpenseModalOpen] = useState(false)
+  const [expenseForm, setExpenseForm] = useState({
+    expenseDate: toLocalDateKey(),
+    title: '',
+    amount: '',
+    note: '',
+  })
 
   // Report state
   const todayKey = toLocalDateKey()
@@ -121,16 +137,18 @@ export default function App() {
 
   const loadAll = useCallback(async () => {
     try {
-      const [s, it, sl, lg] = await Promise.all([
+      const [s, it, sl, lg, ex] = await Promise.all([
         fetchShop(),
         fetchItems(),
         fetchSales(),
         fetchStockLogs(),
+        fetchExpenses(),
       ])
       setShop(s)
       setItems(it)
       setSales(sl)
       setStockLogs(lg)
+      setExpenses(ex)
     } finally {
       setInitialLoading(false)
     }
@@ -396,6 +414,32 @@ export default function App() {
     showToast('✓ အကြွေးရှင်းပြီး မှတ်သားပြီးပါပြီ')
   }
 
+  const handleAddExpense = (e) => {
+    e.preventDefault()
+    const cleanTitle = expenseForm.title.trim()
+    const amt = toSafeInt(expenseForm.amount)
+    if (!cleanTitle || amt <= 0) {
+      showToast('အကြောင်းအရာနှင့် ပမာဏ မှန်ကန်စွာ ထည့်ပေးပါ')
+      return
+    }
+    const nextExpenses = addExpenseInstant({
+      expenseDate: expenseForm.expenseDate || todayKey,
+      title: cleanTitle,
+      amount: amt,
+      note: expenseForm.note.trim(),
+    })
+    setExpenses(nextExpenses)
+    setExpenseModalOpen(false)
+    setExpenseForm({ expenseDate: todayKey, title: '', amount: '', note: '' })
+    showToast(`✓ စရိတ်မှတ်ပြီး (${formatMMK(amt)})`)
+  }
+
+  const handleDeleteExpense = (id) => {
+    if (!window.confirm('ဒီစရိတ်မှတ်တမ်းကို ဖျက်မှာ သေချာပါသလား?')) return
+    setExpenses(removeExpenseInstant(id))
+    showToast('✓ စရိတ်မှတ်တမ်း ဖျက်ပြီးပါပြီ')
+  }
+
   const reportData = useMemo(() => {
     const scopedSales = sales.filter((s) => {
       if (reportScope === 'daily') return toLocalDateKey(s.createdAt) === reportDate
@@ -403,9 +447,32 @@ export default function App() {
       return true
     })
 
+    const scopedExpenses = expenses.filter((ex) => {
+      const dKey = ex.expenseDate || toLocalDateKey(ex.createdAt)
+      if (reportScope === 'daily') return dKey === reportDate
+      if (reportScope === 'monthly') return dKey.slice(0, 7) === reportMonth
+      return true
+    })
+
     const revenue = scopedSales.reduce((a, b) => a + Number(b.totalRevenue || 0), 0)
     const cost = scopedSales.reduce((a, b) => a + Number(b.totalCost || 0), 0)
     const profit = scopedSales.reduce((a, b) => a + Number(b.totalProfit || 0), 0)
+    const totalExpenses = scopedExpenses.reduce((a, b) => a + Number(b.amount || 0), 0)
+
+    let cashTotal = 0
+    let kpayTotal = 0
+    let creditTotal = 0
+    for (const s of scopedSales) {
+      const amt = Number(s.totalRevenue || 0)
+      if (!s.isPaid || s.paymentMethod === 'အကြွေး') {
+        creditTotal += amt
+      } else if (String(s.paymentMethod || '').includes('KPay')) {
+        kpayTotal += amt
+      } else {
+        cashTotal += amt
+      }
+    }
+
     const unpaidCredit = scopedSales
       .filter((s) => !s.isPaid)
       .reduce((a, b) => a + Number(b.totalRevenue || 0), 0)
@@ -428,16 +495,93 @@ export default function App() {
       (a, b) => b.revenue - a.revenue
     )
 
+    // Daily Payment Summary History (separate per-day record for KPay / အကြွေး / လက်ငင်း)
+    const dailyMap = {}
+    for (const s of sales) {
+      const dKey = toLocalDateKey(s.createdAt) || 'Unknown'
+      if (!dailyMap[dKey]) {
+        dailyMap[dKey] = { date: dKey, cash: 0, kpay: 0, credit: 0, total: 0, count: 0 }
+      }
+      const amt = Number(s.totalRevenue || 0)
+      dailyMap[dKey].total += amt
+      dailyMap[dKey].count += 1
+      if (!s.isPaid || s.paymentMethod === 'အကြွေး') {
+        dailyMap[dKey].credit += amt
+      } else if (String(s.paymentMethod || '').includes('KPay')) {
+        dailyMap[dKey].kpay += amt
+      } else {
+        dailyMap[dKey].cash += amt
+      }
+    }
+    const dailyPaymentHistory = Object.values(dailyMap).sort((a, b) =>
+      b.date.localeCompare(a.date)
+    )
+
     return {
       scopedSales,
+      scopedExpenses,
       count: scopedSales.length,
       revenue,
       cost,
       profit,
+      totalExpenses,
+      netProfitAfterExpenses: profit - totalExpenses,
+      cashTotal,
+      kpayTotal,
+      creditTotal,
       unpaidCredit,
       itemsBreakdown,
+      dailyPaymentHistory,
     }
-  }, [sales, reportScope, reportDate, reportMonth])
+  }, [sales, expenses, reportScope, reportDate, reportMonth])
+
+  // Daily Restock Summary (ဒီနေ့ ဖြည့်လိုက်တဲ့ ပစ္စည်းစာရင်း သီးသန့်)
+  const dailyRestockSummary = useMemo(() => {
+    const dayLogs = stockLogs.filter(
+      (l) =>
+        l.changeQty > 0 &&
+        ['add', 'restock'].includes(l.actionType) &&
+        toLocalDateKey(l.createdAt) === restockDate
+    )
+
+    const itemMap = {}
+    let totalQty = 0
+    let totalRetailValue = 0
+    let totalCostValue = 0
+
+    for (const l of dayLogs) {
+      const matched = items.find((x) => x.id === l.itemId || x.name === l.itemName)
+      const unitSell = Number(matched?.sellPrice || 0)
+      const unitCost = Number(matched?.costPrice || 0)
+      const qty = Number(l.changeQty || 0)
+      totalQty += qty
+      totalRetailValue += qty * unitSell
+      totalCostValue += qty * unitCost
+
+      const key = l.itemId || l.itemName
+      if (!itemMap[key]) {
+        itemMap[key] = {
+          id: key,
+          name: matched?.name || l.itemName,
+          emoji: matched?.emoji || l.emoji || '🍪',
+          qty: 0,
+          retailValue: 0,
+          costValue: 0,
+        }
+      }
+      itemMap[key].qty += qty
+      itemMap[key].retailValue += qty * unitSell
+      itemMap[key].costValue += qty * unitCost
+    }
+
+    return {
+      entriesCount: dayLogs.length,
+      totalQty,
+      totalRetailValue,
+      totalCostValue,
+      itemsList: Object.values(itemMap).sort((a, b) => b.qty - a.qty),
+    }
+  }, [stockLogs, items, restockDate])
 
   const inventoryStats = useMemo(() => {
     let totalUnits = 0
@@ -982,6 +1126,93 @@ export default function App() {
               </div>
             )}
 
+            {/* 1.5 Dedicated Daily Restock Record (ဒီနေ့ ဖြည့်လိုက်တဲ့ ပစ္စည်းစာရင်း သီးသန့်) */}
+            <div className="bg-[#131815] rounded-2xl p-4 border border-lime-400/35 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h3 className="font-extrabold text-sm text-white">
+                    📦 နေ့စဉ် ပစ္စည်းဖြည့်မှတ်တမ်း (သီးသန့်)
+                  </h3>
+                  <p className="text-[11px] text-zinc-400">
+                    ပစ္စည်းဝယ်ဖြည့်သမျှ အရေအတွက်နှင့် စုစုပေါင်းတန်ဖိုး
+                  </p>
+                </div>
+                <div className="flex items-center gap-1.5">
+                  <input
+                    type="date"
+                    value={restockDate}
+                    onChange={(e) => setRestockDate(e.target.value)}
+                    className="px-2.5 py-1 rounded-xl border border-white/15 text-[11px] font-bold bg-[#0A0D0B] text-white"
+                  />
+                  {restockDate !== todayKey && (
+                    <button
+                      onClick={() => setRestockDate(todayKey)}
+                      className="px-2 py-1 rounded-lg bg-lime-400/15 text-lime-300 text-[11px] font-bold cursor-pointer"
+                    >
+                      ဒီနေ့
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 gap-2.5">
+                <div className="bg-[#0A0D0B] rounded-xl p-3 border border-white/10">
+                  <div className="text-[10px] font-bold text-zinc-400">
+                    ဖြည့်ထားသော စုစုပေါင်းအရေအတွက်
+                  </div>
+                  <div className="text-lg font-extrabold text-lime-400 mt-0.5">
+                    +{dailyRestockSummary.totalQty} ခု
+                  </div>
+                  <div className="text-[10px] text-zinc-500">
+                    {dailyRestockSummary.itemsList.length} မျိုး ({dailyRestockSummary.entriesCount} ကြိမ်)
+                  </div>
+                </div>
+                <div className="bg-[#0A0D0B] rounded-xl p-3 border border-lime-400/25">
+                  <div className="text-[10px] font-bold text-lime-300">
+                    ဖြည့်လိုက်သော ပိုက်ဆံ Total
+                  </div>
+                  <div className="text-lg font-extrabold text-white mt-0.5">
+                    {formatMMK(
+                      profitUnlocked && dailyRestockSummary.totalCostValue > 0
+                        ? dailyRestockSummary.totalCostValue
+                        : dailyRestockSummary.totalRetailValue
+                    )}
+                  </div>
+                  <div className="text-[10px] text-zinc-500">
+                    {profitUnlocked ? 'အရင်းတန်ဖိုး စုစုပေါင်း' : 'ရောင်းဈေးတန်ဖိုး စုစုပေါင်း'}
+                  </div>
+                </div>
+              </div>
+
+              {dailyRestockSummary.itemsList.length === 0 ? (
+                <p className="text-xs text-zinc-500 text-center py-3">
+                  {restockDate === todayKey ? 'ဒီနေ့' : restockDate} တွင် ပစ္စည်းထပ်ဖြည့်ထားခြင်း မရှိသေးပါ။
+                </p>
+              ) : (
+                <div className="divide-y divide-white/10 max-h-56 overflow-y-auto">
+                  {dailyRestockSummary.itemsList.map((r) => (
+                    <div
+                      key={r.id}
+                      className="py-2 flex items-center justify-between gap-2 text-xs"
+                    >
+                      <div className="flex items-center gap-2 min-w-0">
+                        <span>{r.emoji}</span>
+                        <span className="font-bold text-white truncate">{r.name}</span>
+                      </div>
+                      <div className="flex items-center gap-3 shrink-0">
+                        <span className="px-2 py-0.5 rounded-lg bg-lime-400/15 text-lime-300 font-extrabold">
+                          +{r.qty} ခု
+                        </span>
+                        <span className="font-bold text-zinc-200 w-20 text-right">
+                          {formatMMK(profitUnlocked ? r.costValue : r.retailValue)}
+                        </span>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+
             {/* 2. Top-Selling Items with 3-Level Colored Star Ratings */}
             <div className="bg-[#131815] rounded-2xl p-4 border border-white/10 space-y-3">
               <div className="flex flex-wrap items-center justify-between gap-2">
@@ -1305,7 +1536,7 @@ export default function App() {
               )}
             </div>
 
-            {/* Public Sales Cards (Revenue + Unpaid Credit only) */}
+            {/* Public Sales Cards (Revenue + Unpaid Credit) */}
             <div className="grid grid-cols-2 gap-3">
               <div className="bg-[#131815] rounded-2xl p-4 border border-white/10">
                 <div className="text-[11px] font-bold text-zinc-400">
@@ -1330,6 +1561,159 @@ export default function App() {
                   မရှင်းရသေးသော စာရင်း
                 </div>
               </div>
+            </div>
+
+            {/* Dedicated Daily Payment Method Breakdown (လက်ငင်း / KPay / အကြွေး သီးသန့်စာရင်း) */}
+            <div className="bg-[#131815] rounded-2xl p-4 border border-white/10 space-y-3">
+              <div className="flex items-center justify-between">
+                <h3 className="font-extrabold text-sm text-white">
+                  💳 ငွေချေပုံစံအလိုက် Total (သီးသန့်စာရင်း)
+                </h3>
+                <span className="text-[10px] font-bold text-zinc-400">
+                  {reportScope === 'daily'
+                    ? reportDate
+                    : reportScope === 'monthly'
+                      ? reportMonth
+                      : 'အားလုံး'}
+                </span>
+              </div>
+
+              <div className="grid grid-cols-3 gap-2">
+                <div className="bg-[#0A0D0B] rounded-xl p-3 border border-lime-400/25">
+                  <div className="text-[10px] font-bold text-lime-300">
+                    လက်ငင်း Total
+                  </div>
+                  <div className="text-sm sm:text-base font-extrabold text-white mt-1">
+                    {formatMMK(reportData.cashTotal)}
+                  </div>
+                </div>
+                <div className="bg-[#0A0D0B] rounded-xl p-3 border border-sky-400/25">
+                  <div className="text-[10px] font-bold text-sky-300">
+                    KPay/Wave Total
+                  </div>
+                  <div className="text-sm sm:text-base font-extrabold text-sky-300 mt-1">
+                    {formatMMK(reportData.kpayTotal)}
+                  </div>
+                </div>
+                <div className="bg-[#0A0D0B] rounded-xl p-3 border border-amber-400/25">
+                  <div className="text-[10px] font-bold text-amber-300">
+                    အကြွေး Total
+                  </div>
+                  <div className="text-sm sm:text-base font-extrabold text-amber-300 mt-1">
+                    {formatMMK(reportData.creditTotal)}
+                  </div>
+                </div>
+              </div>
+
+              {reportData.dailyPaymentHistory.length > 0 && (
+                <div className="pt-2 border-t border-white/10 space-y-1.5 max-h-48 overflow-y-auto">
+                  <div className="text-[10px] font-bold text-zinc-400">
+                    နေ့ရက်အလိုက် မှတ်တမ်း (နှိပ်ပြီး ကြည့်နိုင်)
+                  </div>
+                  {reportData.dailyPaymentHistory.slice(0, 14).map((d) => (
+                    <button
+                      key={d.date}
+                      type="button"
+                      onClick={() => {
+                        setReportScope('daily')
+                        setReportDate(d.date)
+                      }}
+                      className={`w-full px-2.5 py-2 rounded-xl border text-left flex flex-wrap items-center justify-between gap-2 text-[11px] transition cursor-pointer ${
+                        reportScope === 'daily' && reportDate === d.date
+                          ? 'bg-lime-400/10 border-lime-400/40'
+                          : 'bg-[#0A0D0B] border-white/5 hover:border-white/20'
+                      }`}
+                    >
+                      <span className="font-extrabold text-white">
+                        {d.date} {d.date === todayKey ? '(ဒီနေ့)' : ''}
+                      </span>
+                      <div className="flex flex-wrap gap-2 text-[10px] font-bold">
+                        <span className="text-lime-300">လက်ငင်း: {formatMMK(d.cash)}</span>
+                        <span className="text-sky-300">KPay: {formatMMK(d.kpay)}</span>
+                        <span className="text-amber-300">ကြွေး: {formatMMK(d.credit)}</span>
+                      </div>
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            {/* Dedicated Shopping Day General Expenses Record (ပစ္စည်းသွားဝယ်တဲ့နေ့ ထွေထွေသုံးစရိတ်) */}
+            <div className="bg-[#131815] rounded-2xl p-4 border border-white/10 space-y-3">
+              <div className="flex items-center justify-between gap-2">
+                <div>
+                  <h3 className="font-extrabold text-sm text-white flex items-center gap-1.5">
+                    <Receipt className="w-4 h-4 text-rose-400" />
+                    <span>ထွေထွေသုံးစရိတ် မှတ်တမ်း</span>
+                  </h3>
+                  <p className="text-[11px] text-zinc-400">
+                    ပစ္စည်းသွားဝယ်တဲ့နေ့ ဆီဖိုး၊ အိတ်ဖိုး စသည့် စရိတ်များ
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setExpenseForm({
+                      expenseDate: reportScope === 'daily' ? reportDate : todayKey,
+                      title: '',
+                      amount: '',
+                      note: '',
+                    })
+                    setExpenseModalOpen(true)
+                  }}
+                  className="px-3 py-2 rounded-xl bg-rose-500/20 hover:bg-rose-500/30 border border-rose-400/35 text-rose-200 text-xs font-extrabold flex items-center gap-1 shrink-0 cursor-pointer"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  <span>စရိတ်မှတ်မယ်</span>
+                </button>
+              </div>
+
+              <div className="bg-[#0A0D0B] rounded-xl p-3 border border-rose-500/25 flex items-center justify-between">
+                <span className="text-xs font-bold text-zinc-300">
+                  စုစုပေါင်း ထွေထွေသုံးစရိတ် ({reportData.scopedExpenses.length} ကြိမ်)
+                </span>
+                <span className="text-base font-extrabold text-rose-400">
+                  -{formatMMK(reportData.totalExpenses)}
+                </span>
+              </div>
+
+              {reportData.scopedExpenses.length === 0 ? (
+                <p className="text-xs text-zinc-500 text-center py-3">
+                  ထွေထွေသုံးစရိတ် မှတ်ထားခြင်း မရှိသေးပါ။
+                </p>
+              ) : (
+                <div className="space-y-2 max-h-56 overflow-y-auto">
+                  {reportData.scopedExpenses.map((ex) => (
+                    <div
+                      key={ex.id}
+                      className="p-2.5 rounded-xl bg-[#0A0D0B] border border-white/10 flex items-center justify-between gap-2"
+                    >
+                      <div className="min-w-0">
+                        <div className="font-bold text-xs text-white truncate">
+                          {ex.title}
+                        </div>
+                        <div className="text-[10px] text-zinc-400 mt-0.5">
+                          📅 {ex.expenseDate}
+                          {ex.note ? ` · ${ex.note}` : ''}
+                        </div>
+                      </div>
+                      <div className="flex items-center gap-2 shrink-0">
+                        <span className="text-xs font-extrabold text-rose-400">
+                          -{formatMMK(ex.amount)}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => handleDeleteExpense(ex.id)}
+                          className="p-1 rounded-lg text-zinc-500 hover:text-rose-400 hover:bg-rose-500/15 cursor-pointer"
+                          title="ဖျက်မယ်"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
             </div>
 
             {/* PASSCODE-LOCKED PROFIT VAULT */}
@@ -1396,7 +1780,9 @@ export default function App() {
                 <div className="flex flex-wrap gap-2 pt-1 border-t border-white/10">
                   <button
                     type="button"
-                    onClick={() => exportFullBackupJSON(shop, items, sales, stockLogs)}
+                    onClick={() =>
+                      exportFullBackupJSON(shop, items, sales, stockLogs, expenses)
+                    }
                     className="px-3 py-1.5 rounded-xl bg-white/10 hover:bg-white/15 text-zinc-200 text-[11px] font-bold flex items-center gap-1.5 cursor-pointer"
                   >
                     <Download className="w-3.5 h-3.5" /> Backup သိမ်းမယ် (.json)
@@ -1590,6 +1976,110 @@ export default function App() {
           })}
         </div>
       </nav>
+
+      {/* Add Expense Modal (ပစ္စည်းသွားဝယ်တဲ့နေ့ ထွေထွေသုံးစရိတ်) */}
+      {expenseModalOpen && (
+        <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4">
+          <form
+            onSubmit={handleAddExpense}
+            className="bg-[#121714] border border-rose-400/35 w-full max-w-sm rounded-3xl p-5 space-y-3.5 shadow-2xl"
+          >
+            <div className="flex items-center justify-between">
+              <h3 className="font-extrabold text-base text-white flex items-center gap-1.5">
+                <Receipt className="w-4 h-4 text-rose-400" />
+                <span>ထွေထွေသုံးစရိတ် မှတ်ရန်</span>
+              </h3>
+              <button
+                type="button"
+                onClick={() => setExpenseModalOpen(false)}
+                className="p-1 rounded-full hover:bg-white/10 text-zinc-400 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div>
+              <label className="text-xs font-bold text-zinc-400 block mb-1">
+                နေ့စွဲ *
+              </label>
+              <input
+                type="date"
+                required
+                value={expenseForm.expenseDate}
+                onChange={(e) =>
+                  setExpenseForm({ ...expenseForm, expenseDate: e.target.value })
+                }
+                className="w-full px-3.5 py-2.5 rounded-xl bg-[#0A0D0B] border border-white/15 text-sm text-white outline-none focus:border-rose-400"
+              />
+            </div>
+
+            <div>
+              <label className="text-xs font-bold text-zinc-400 block mb-1">
+                ဘာအတွက် သုံးလိုက်လဲ *
+              </label>
+              <input
+                type="text"
+                required
+                value={expenseForm.title}
+                onChange={(e) =>
+                  setExpenseForm({ ...expenseForm, title: e.target.value })
+                }
+                placeholder="ဥပမာ - ဆိုင်ကယ်ဆီဖိုး / အိတ်ဖိုး / လမ်းစရိတ်"
+                className="w-full px-3.5 py-2.5 rounded-xl bg-[#0A0D0B] border border-white/15 text-sm text-white outline-none focus:border-rose-400"
+                autoFocus
+              />
+            </div>
+
+            <div>
+              <label className="text-xs font-bold text-zinc-400 block mb-1">
+                ကုန်ကျငွေ ပမာဏ (Ks) *
+              </label>
+              <input
+                type="text"
+                inputMode="numeric"
+                required
+                value={expenseForm.amount}
+                onChange={(e) =>
+                  setExpenseForm({ ...expenseForm, amount: e.target.value })
+                }
+                placeholder="ဥပမာ - 3000"
+                className="w-full px-3.5 py-2.5 rounded-xl bg-[#0A0D0B] border border-white/15 text-sm text-white outline-none focus:border-rose-400"
+              />
+            </div>
+
+            <div>
+              <label className="text-xs font-bold text-zinc-400 block mb-1">
+                မှတ်ချက် (မထည့်လည်းရ)
+              </label>
+              <input
+                type="text"
+                value={expenseForm.note}
+                onChange={(e) =>
+                  setExpenseForm({ ...expenseForm, note: e.target.value })
+                }
+                placeholder="ဥပမာ - ဈေးသွားဝယ်ရင်း ဆီဖြည့်"
+                className="w-full px-3.5 py-2.5 rounded-xl bg-[#0A0D0B] border border-white/15 text-sm text-white outline-none focus:border-rose-400"
+              />
+            </div>
+
+            <div className="flex gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => setExpenseModalOpen(false)}
+                className="flex-1 py-2.5 rounded-xl bg-white/10 text-zinc-300 font-bold text-sm cursor-pointer"
+              >
+                မလုပ်တော့ပါ
+              </button>
+              <button
+                type="submit"
+                className="flex-1 py-2.5 rounded-xl bg-rose-500 hover:bg-rose-400 text-white font-extrabold text-sm cursor-pointer"
+              >
+                ✓ စရိတ်သိမ်းမယ်
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
 
       {/* Custom Stock Inflow Modal (+ ထည့်) */}
       {restockTarget && (
