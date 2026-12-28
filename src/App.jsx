@@ -135,6 +135,8 @@ export default function App() {
   const [reportScope, setReportScope] = useState('daily') // daily | monthly | all
   const [reportDate, setReportDate] = useState(todayKey)
   const [reportMonth, setReportMonth] = useState(thisMonthKey)
+  const [creditTab, setCreditTab] = useState('unpaid') // unpaid | paid
+  const [creditSearch, setCreditSearch] = useState('')
 
   const loadAll = useCallback(async () => {
     try {
@@ -415,6 +417,21 @@ export default function App() {
     showToast('✓ အကြွေးရှင်းပြီး မှတ်သားပြီးပါပြီ')
   }
 
+  const handleMarkBuyerAllPaid = (saleIds, buyerName) => {
+    if (
+      !window.confirm(
+        `${buyerName} ၏ အကြွေးအားလုံး (${saleIds.length} ကြိမ်) ကို ရှင်းပြီးအဖြစ် မှတ်သားမလား?`
+      )
+    )
+      return
+    let latest = sales
+    for (const sid of saleIds) {
+      latest = markSalePaidInstant(sid)
+    }
+    setSales(latest)
+    showToast(`✓ ${buyerName} ၏ အကြွေးအားလုံး ရှင်းပြီးပါပြီ`)
+  }
+
   const handleAddExpense = (e) => {
     e.preventDefault()
     const cleanTitle = expenseForm.title.trim()
@@ -535,6 +552,67 @@ export default function App() {
       dailyPaymentHistory,
     }
   }, [sales, expenses, reportScope, reportDate, reportMonth])
+
+  // Dedicated Credit Buyers Ledger (အကြွေးဝယ်ထားသူများ သီးသန့်စာရင်း)
+  const creditLedger = useMemo(() => {
+    const unpaidSales = sales.filter(
+      (s) => !s.isPaid || s.paymentMethod === 'အကြွေး'
+    )
+    const paidCreditSales = sales.filter(
+      (s) => s.isPaid && String(s.paymentMethod || '').includes('ရှင်းပြီး')
+    )
+    const totalAllUnpaid = unpaidSales.reduce(
+      (sum, s) => sum + Number(s.totalRevenue || 0),
+      0
+    )
+
+    const activeSales = creditTab === 'unpaid' ? unpaidSales : paidCreditSales
+    const groupMap = {}
+    for (const s of activeSales) {
+      const buyerName = (s.note || '').trim() || 'အမည်မထည့်ထားသူ'
+      if (!groupMap[buyerName]) {
+        groupMap[buyerName] = {
+          buyerName,
+          totalAmount: 0,
+          count: 0,
+          sales: [],
+          latestAt: s.createdAt,
+        }
+      }
+      groupMap[buyerName].totalAmount += Number(s.totalRevenue || 0)
+      groupMap[buyerName].count += 1
+      groupMap[buyerName].sales.push(s)
+      if ((s.createdAt || '') > (groupMap[buyerName].latestAt || '')) {
+        groupMap[buyerName].latestAt = s.createdAt
+      }
+    }
+
+    const q = creditSearch.trim().toLowerCase()
+    const groups = Object.values(groupMap)
+      .filter((g) => {
+        if (!q) return true
+        if (g.buyerName.toLowerCase().includes(q)) return true
+        return g.sales.some((s) =>
+          (s.items || []).some((it) =>
+            String(it.name || '').toLowerCase().includes(q)
+          )
+        )
+      })
+      .sort((a, b) => b.totalAmount - a.totalAmount)
+
+    const unpaidBuyerSet = new Set(
+      unpaidSales.map((s) => (s.note || '').trim() || 'အမည်မထည့်ထားသူ')
+    )
+
+    return {
+      totalAllUnpaid,
+      unpaidCount: unpaidSales.length,
+      unpaidBuyersCount: unpaidBuyerSet.size,
+      paidCount: paidCreditSales.length,
+      activeCount: activeSales.length,
+      groups,
+    }
+  }, [sales, creditTab, creditSearch])
 
   // Daily Restock Summary (ဒီနေ့ / မနေ့က / နေ့ရက်အလိုက် ပစ္စည်းဖြည့်မှတ်တမ်း သီးသန့်)
   const dailyRestockSummary = useMemo(() => {
@@ -1646,17 +1724,171 @@ export default function App() {
                 </div>
               </div>
 
-              <div className="bg-amber-400/10 rounded-2xl p-4 border border-amber-400/30">
-                <div className="text-[11px] font-bold text-amber-300 flex items-center gap-1">
-                  <Wallet className="w-3.5 h-3.5" /> အကြွေးကျန်
+              <button
+                type="button"
+                onClick={() => {
+                  setCreditTab('unpaid')
+                  document
+                    .getElementById('credit-buyers-section')
+                    ?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+                }}
+                className="bg-amber-400/10 hover:bg-amber-400/15 rounded-2xl p-4 border border-amber-400/30 text-left transition cursor-pointer"
+              >
+                <div className="text-[11px] font-bold text-amber-300 flex items-center justify-between gap-1">
+                  <span className="flex items-center gap-1">
+                    <Wallet className="w-3.5 h-3.5" /> အကြွေးကျန်
+                  </span>
+                  <span className="text-[10px] text-amber-200/80">ကြည့်မယ် ↓</span>
                 </div>
                 <div className="text-xl font-extrabold text-amber-300 mt-1">
-                  {formatMMK(reportData.unpaidCredit)}
+                  {formatMMK(creditLedger.totalAllUnpaid)}
                 </div>
                 <div className="text-[11px] text-amber-200/70 mt-0.5">
-                  မရှင်းရသေးသော စာရင်း
+                  {creditLedger.unpaidBuyersCount} ဦး ({creditLedger.unpaidCount} ကြိမ်)
+                </div>
+              </button>
+            </div>
+
+            {/* Dedicated Credit Buyers List (အကြွေးဝယ်ထားသူများ သီးသန့်စာရင်း) */}
+            <div
+              id="credit-buyers-section"
+              className="bg-[#131815] rounded-2xl p-4 border border-amber-400/35 space-y-3"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h3 className="font-extrabold text-sm text-white flex items-center gap-1.5">
+                    <Wallet className="w-4 h-4 text-amber-400" />
+                    <span>အကြွေးဝယ်ထားသူများ စာရင်း (သီးသန့်)</span>
+                  </h3>
+                  <p className="text-[11px] text-zinc-400">
+                    ဘယ်သူတွေ ဘာဝယ်ထားပြီး ဘယ်လောက်ကျန်လဲ သီးသန့်ကြည့်နိုင်
+                  </p>
+                </div>
+                <div className="flex gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => setCreditTab('unpaid')}
+                    className={`px-2.5 py-1 rounded-lg text-[11px] font-extrabold cursor-pointer ${
+                      creditTab === 'unpaid'
+                        ? 'bg-amber-400 text-black'
+                        : 'bg-white/5 text-zinc-300 hover:bg-white/10'
+                    }`}
+                  >
+                    မရှင်းရသေး ({creditLedger.unpaidCount})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setCreditTab('paid')}
+                    className={`px-2.5 py-1 rounded-lg text-[11px] font-extrabold cursor-pointer ${
+                      creditTab === 'paid'
+                        ? 'bg-lime-400 text-black'
+                        : 'bg-white/5 text-zinc-300 hover:bg-white/10'
+                    }`}
+                  >
+                    ရှင်းပြီးသား ({creditLedger.paidCount})
+                  </button>
                 </div>
               </div>
+
+              {creditLedger.activeCount > 0 && (
+                <div className="relative">
+                  <Search className="w-3.5 h-3.5 text-zinc-500 absolute left-3 top-1/2 -translate-y-1/2" />
+                  <input
+                    type="text"
+                    value={creditSearch}
+                    onChange={(e) => setCreditSearch(e.target.value)}
+                    placeholder="ဝယ်သူနာမည် / အခန်း / မုန့်အမည် ရှာကြည့်မယ်..."
+                    className="w-full pl-9 pr-3 py-2 rounded-xl bg-[#0A0D0B] border border-white/10 focus:border-amber-400/60 outline-none text-xs text-white placeholder:text-zinc-500"
+                  />
+                </div>
+              )}
+
+              {creditLedger.groups.length === 0 ? (
+                <p className="text-xs text-zinc-500 text-center py-4">
+                  {creditTab === 'unpaid'
+                    ? 'မရှင်းရသေးသော အကြွေးဝယ်သူ မရှိပါ 🎉'
+                    : 'ရှင်းပြီးသား အကြွေးမှတ်တမ်း မရှိသေးပါ။'}
+                </p>
+              ) : (
+                <div className="space-y-2.5 max-h-96 overflow-y-auto pr-0.5">
+                  {creditLedger.groups.map((group) => (
+                    <div
+                      key={group.buyerName}
+                      className="rounded-2xl bg-[#0A0D0B] border border-amber-400/25 p-3 space-y-2"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="min-w-0">
+                          <div className="font-extrabold text-xs sm:text-sm text-white truncate">
+                            👤 {group.buyerName}
+                          </div>
+                          <div className="text-[10px] text-zinc-400">
+                            {group.count} ကြိမ် · နောက်ဆုံး: {toLocalDateKey(group.latestAt)}
+                          </div>
+                        </div>
+                        <div className="flex items-center gap-2 shrink-0">
+                          <span
+                            className={`text-sm font-extrabold ${
+                              creditTab === 'unpaid'
+                                ? 'text-amber-300'
+                                : 'text-lime-400'
+                            }`}
+                          >
+                            {formatMMK(group.totalAmount)}
+                          </span>
+                          {creditTab === 'unpaid' && group.sales.length > 1 && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                handleMarkBuyerAllPaid(
+                                  group.sales.map((x) => x.id),
+                                  group.buyerName
+                                )
+                              }
+                              className="px-2 py-1 rounded-lg bg-lime-400 hover:bg-lime-300 text-black text-[10px] font-extrabold cursor-pointer"
+                            >
+                              အကုန်ရှင်းပြီး
+                            </button>
+                          )}
+                        </div>
+                      </div>
+
+                      <div className="divide-y divide-white/10 border-t border-white/10 pt-1.5 space-y-1.5">
+                        {group.sales.map((s) => (
+                          <div
+                            key={s.id}
+                            className="pt-1.5 first:pt-0 flex items-center justify-between gap-2 text-[11px]"
+                          >
+                            <div className="min-w-0">
+                              <div className="text-zinc-200 font-medium">
+                                {(s.items || [])
+                                  .map((i) => `${i.name} × ${i.qty}`)
+                                  .join('၊ ')}
+                              </div>
+                              <div className="text-[10px] text-zinc-500">
+                                📅 {toLocalDateKey(s.createdAt)} · {formatTime(s.createdAt)}
+                              </div>
+                            </div>
+                            <div className="flex items-center gap-2 shrink-0">
+                              <span className="font-bold text-white">
+                                {formatMMK(s.totalRevenue)}
+                              </span>
+                              {!s.isPaid && (
+                                <button
+                                  type="button"
+                                  onClick={() => handleMarkPaid(s.id)}
+                                  className="px-2 py-1 rounded-lg bg-lime-400/20 hover:bg-lime-400/30 border border-lime-400/40 text-lime-300 text-[10px] font-extrabold flex items-center gap-1 cursor-pointer"
+                                >
+                                  <CheckCircle2 className="w-3 h-3" /> ရှင်းပြီး
+                                </button>
+                              )}
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
             </div>
 
             {/* Dedicated Daily Payment Method Breakdown (လက်ငင်း / KPay / အကြွေး သီးသန့်စာရင်း) */}
